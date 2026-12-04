@@ -95,12 +95,12 @@ func SuRecordFromObject(ob *SuObject) *SuRecord {
 		ob: SuObject{list: ob.list, named: ob.named, defval: EmptyStr}}
 }
 
-func SuRecordFromRow(row Row, hdr *Header, table string, tran *SuTran) *SuRecord {
+func SuRecordFromRow(row Row, hdr *Header, table string, tran *SuTran, off uint64) *SuRecord {
 	rec := SuRecord{ob: SuObject{defval: EmptyStr},
 		row: row, hdr: hdr, tran: tran, userow: true, status: OLD}
 	if table != "" {
 		rec.table = table
-		rec.recoff = row[0].Off
+		rec.recoff = off
 	}
 	return &rec
 }
@@ -113,7 +113,7 @@ func (r *SuRecord) ensureDeps() {
 
 func deps(row Row, hdr *Header) map[string][]string {
 	dependents := map[string][]string{}
-	if row != nil {
+	if !row.Eof() {
 		for _, flds := range hdr.Fields {
 			for _, f := range flds {
 				if strings.HasSuffix(f, "_deps") {
@@ -279,9 +279,9 @@ func (r *SuRecord) toObject() *SuObject {
 		for ri, rf := range r.hdr.Fields {
 			for fi, f := range rf {
 				if f != "-" && !strings.HasSuffix(f, "_deps") {
-					key := SuStr(f)
+					key := StrVal(f)
 					if !r.ob.hasKey(key) {
-						if raw := r.row[ri].GetRaw(fi); raw != "" {
+						if raw := r.row.Get(ri).GetRaw(fi); raw != "" {
 							if len(raw) > 0 && raw[0] == PackForward {
 								r.attachRule(f, makeFwdRule(raw[1:]))
 							} else {
@@ -335,7 +335,7 @@ func (r *SuRecord) DeleteAll() {
 	r.Lock()
 	defer r.Unlock()
 	r.ob.deleteAll()
-	r.row = nil
+	r.row = Row{}
 	r.userow = false
 }
 
@@ -358,33 +358,29 @@ func (r *SuRecord) IsNew() bool {
 	return r.status == NEW
 }
 
-func (r *SuRecord) Delete(th *Thread, key Value) bool {
+func (r *SuRecord) Delete(th *Thread, key Value) Value {
 	return r.delete(th, key, r.ob.delete)
 }
 
-func (r *SuRecord) Erase(th *Thread, key Value) bool {
+func (r *SuRecord) Erase(th *Thread, key Value) Value {
 	return r.delete(th, key, r.ob.erase)
 }
 
-func (r *SuRecord) delete(th *Thread, key Value, fn func(Value) bool) bool {
+func (r *SuRecord) delete(th *Thread, key Value, fn func(Value) Value) Value {
 	r.Lock()
 	defer r.Unlock()
 	r.ensureDeps()
 	r.ob.mustBeMutable()
-	// have to unpack
-	// because we have no way to delete from row
 	r.toObject()
-	// have to remove row
-	// because we assume if field is missing from object we can use row data
-	r.row = nil
-	if fn(key) {
+	r.row = Row{}
+	v := fn(key)
+	if v != nil {
 		if keystr, ok := key.ToStr(); ok {
 			r.invalidateDependents(keystr)
 			r.callObservers(th, keystr)
 		}
-		return true
 	}
-	return false
+	return v
 }
 
 func (r *SuRecord) ListSize() int {
@@ -409,9 +405,9 @@ func (r *SuRecord) rowSize() int {
 	for ri, rf := range r.hdr.Fields {
 		for fi, f := range rf {
 			if f != "-" && !strings.HasSuffix(f, "_deps") {
-				key := SuStr(f)
+				key := StrVal(f)
 				if !r.ob.hasKey(key) {
-					if val := r.row[ri].GetRaw(fi); val != "" {
+					if val := r.row.Get(ri).GetRaw(fi); val != "" {
 						n++
 					}
 				}
@@ -560,7 +556,7 @@ func (r *SuRecord) callObservers2(th *Thread, key string) {
 				func() {
 					r.Unlock() // can't hold lock while calling observer
 					defer r.Lock()
-					th.PushCall(ofn, r, argSpecMember, SuStr(key))
+					th.PushCall(ofn, r, argSpecMember, StrVal(key))
 				}()
 			}(ofn, key)
 		}
@@ -568,7 +564,7 @@ func (r *SuRecord) callObservers2(th *Thread, key string) {
 }
 
 var argSpecMember = &ArgSpec{Nargs: 1,
-	Spec: []byte{0}, Names: []Value{SuStr("member")}}
+	Spec: []byte{0}, Names: []Value{StrVal("member")}}
 
 type activeObserver struct {
 	obs Value
@@ -636,7 +632,7 @@ func (r *SuRecord) getFromRow(key string) Value {
 		}
 		val := Unpack(raw)
 		if !r.ob.readonly {
-			r.ob.set(SuStr(key), val) // cache unpacked value
+			r.ob.set(StrVal(key), val) // cache unpacked value
 		}
 		return val
 	}
@@ -646,7 +642,7 @@ func (r *SuRecord) getFromRow(key string) Value {
 // deps is used by ToRecord to create the dependencies for a field
 // but without unpacking if it's in the row
 func (r *SuRecord) deps(th *Thread, key string) {
-	result := r.ob.getIfPresent(SuStr(key))
+	result := r.ob.getIfPresent(StrVal(key))
 	if th != nil {
 		if ar := th.rules.top(); ar.rec == r { // identity (not Equal)
 			r.addDependent(ar.key, key)
@@ -669,9 +665,9 @@ func (r *SuRecord) deps(th *Thread, key string) {
 // using the already packed value from the row when possible.
 // It does not add dependencies or handle special fields (e.g. _lower!)
 func (r *SuRecord) getPacked(th *Thread, key string) string {
-	result := r.ob.getIfPresent(SuStr(key)) // NOTE: ob.getIfPresent
+	result := r.ob.getIfPresent(StrVal(key)) // NOTE: ob.getIfPresent
 	packed := ""
-	if result == nil && r.row != nil { // even if !r.userow
+	if result == nil && !r.row.Eof() { // even if !r.userow
 		if s := r.row.GetRaw(r.hdr, key); s != "" {
 			packed = s
 			result = True
@@ -709,9 +705,9 @@ func (r *SuRecord) addDependent(from, to string) {
 func (r *SuRecord) getSpecial(key string) Value {
 	if strings.HasSuffix(key, "_lower!") {
 		basekey := key[0 : len(key)-7]
-		if val := r.getIfPresent(nil, SuStr(basekey)); val != nil {
+		if val := r.getIfPresent(nil, StrVal(basekey)); val != nil {
 			if vs, ok := val.ToStr(); ok {
-				val = SuStr(str.ToLower(vs))
+				val = StrVal(str.ToLower(vs))
 			}
 			return val
 		}
@@ -731,7 +727,7 @@ func (r *SuRecord) callRule(th *Thread, key string) Value {
 	r.trace("call rule", key)
 	val := r.catchRule(th, rule, key)
 	if val != nil && !r.ob.readonly {
-		r.ob.set(SuStr(key), val)
+		r.ob.set(StrVal(key), val)
 	}
 	return val
 }
@@ -852,7 +848,7 @@ func (r *SuRecord) GetDeps(key string) Value {
 			}
 		}
 	}
-	return SuStr(sb.String())
+	return StrVal(sb.String())
 }
 
 func (r *SuRecord) SetDeps(key, deps string) {
@@ -905,7 +901,7 @@ func (r *SuRecord) ToRecord(th *Thread, hdr *Header) Record {
 		}
 	}
 
-	rb := RecordBuilder{}
+	var rb RecordBuilder
 	var tsField string
 	var ts PackableValue
 	for _, f := range fields {
@@ -925,7 +921,7 @@ func (r *SuRecord) ToRecord(th *Thread, hdr *Header) Record {
 		}
 	}
 	if tsField != "" && !r.isReadOnly() {
-		r.ob.set(SuStr(tsField), ts) // NOTE: ob.set
+		r.ob.set(StrVal(tsField), ts) // NOTE: ob.set
 	}
 	return rb.Trim().Build()
 }
@@ -1015,12 +1011,12 @@ func (r *SuRecord) trace(args ...any) {
 //-------------------------------------------------------------------
 
 func makeFwdRule(f string) Value {
-	return fwdrule{field: SuStr(f)}
+	return fwdrule{field: StrVal(f)}
 }
 
 type fwdrule struct {
 	ValueBase[fwdrule]
-	field SuStr
+	field Value
 }
 
 func (r fwdrule) Call(th *Thread, this Value, _ *ArgSpec) Value {

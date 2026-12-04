@@ -32,7 +32,9 @@ type idxSel struct {
 	skipRange pointRange
 
 	// hasDataFilter is where expressions that are not covered by the index
-	hasDataFilter bool
+	hasDataFilter  bool
+	hasIndexFilter bool
+	coveredExprs   []int // predicate positions for range and index filters
 
 	// indexRangeFrac is the fraction of the index
 	// that is selected by the prefix and skip pointRange
@@ -44,6 +46,15 @@ type idxSel struct {
 	// that is selected by the indexFilter
 	// It reduces the number of data rows that need to be filtered.
 	indexFilterFrac float64
+}
+
+// coveredCount returns the number of predicates covered by the index
+// range or index filter. It is nil safe (no idxSel means nothing is covered).
+func (is *idxSel) coveredCount() int {
+	if is == nil {
+		return 0
+	}
+	return len(is.coveredExprs)
 }
 
 func (is *idxSel) HasSkipScan() bool {
@@ -60,7 +71,7 @@ func (is *idxSel) RangeCols() []string {
 	return cols
 }
 
-func (is idxSel) String() string {
+func (is *idxSel) String() string {
 	sb := &strings.Builder{}
 	sb.WriteString(str.Join("(,)", is.index))
 
@@ -108,7 +119,7 @@ func (is idxSel) String() string {
 			sb.WriteString(" ir: ")
 			sb.WriteString(fracStr(is.indexRangeFrac))
 		}
-		if is.indexFilterFrac != 0 && is.indexFilterFrac != 1 {
+		if is.hasIndexFilter {
 			sb.WriteString(" if: ")
 			sb.WriteString(fracStr(is.indexFilterFrac))
 		}

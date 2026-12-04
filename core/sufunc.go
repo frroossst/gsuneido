@@ -51,7 +51,7 @@ func (f *SuFunc) Call(th *Thread, this Value, as *ArgSpec) Value {
 			} else { // privatize
 				name = f.ClassName + "_" + name
 			}
-			this.Put(th, SuStr(name), args[i])
+			this.Put(th, StrVal(name), args[i])
 		}
 	}
 	return th.invoke(f, this)
@@ -154,7 +154,7 @@ func (f *SuFunc) coverToOb(ob *SuObject, counts bool) {
 		}
 		var v Value
 		if counts {
-			v = IntVal(int(f.cover[i]))
+			v = IntVal(f.cover[i])
 		} else {
 			if f.cover[i>>4]&(1<<(i&15)) == 0 {
 				v = False

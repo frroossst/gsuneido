@@ -52,7 +52,7 @@ func suRec(rec Record, hdr *Header, tran *SuTran) Value {
 	if rec == "" {
 		return False
 	}
-	return SuRecordFromRow(Row{DbRec{Record: rec}}, hdr, "", tran)
+	return SuRecordFromRow(NewRow(rec), hdr, "", tran, 0)
 }
 
 func (t *triggers) call2(th *Thread, tran *SuTran, table string,
@@ -65,7 +65,14 @@ func (t *triggers) call2(th *Thread, tran *SuTran, table string,
 	if fn == nil {
 		return
 	}
+	// run trigger with all permissions
+	perms := th.SetPerms(AllPerms)
+	newPerms := th.SetNewPerms(nil)
+	trPerms := tran.SetPerms(AllPerms)
 	defer func() {
+		tran.SetPerms(trPerms)
+		th.SetPerms(perms)
+		th.SetNewPerms(newPerms)
 		if e := recover(); e != nil {
 			WrapPanic(th, e, name)
 		}

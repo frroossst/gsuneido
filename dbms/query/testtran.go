@@ -4,6 +4,7 @@
 package query
 
 import (
+	"iter"
 	"slices"
 	"strings"
 
@@ -84,44 +85,54 @@ func (testTran) HasTable(table string) bool {
 	return testSchemas[table] != nil
 }
 
+func (testTran) CheckPerm(string, TablePerm) {
+}
+
 var testInfo = map[string]*meta.Info{
-	"alias":   {Nrows: 20, Size: 1000},
-	"task":    {Nrows: 200, Size: 20000},
-	"columns": {Nrows: 1000, Size: 100000},
-	"trans":   {Nrows: 200000, Size: 100000},
-	"hist2":   {Nrows: 1000, Size: 100000},
-	"comp":    {Nrows: 1000, Size: 100000},
-	"comp2":   {Nrows: 0, Size: 0},
+	"alias": {Nrows: 20, Size: 1000},
+	"task":  {Nrows: 200, Size: 20000},
+	"trans": {Nrows: 200000, Size: 100000},
+	"hist2": {Nrows: 1000, Size: 100000},
+	"comp":  {Nrows: 1000, Size: 100000},
+	"comp2": {Nrows: 0, Size: 0},
 }
 
 func (testTran) GetInfo(table string) *meta.Info {
-	if ti, ok := testInfo[table]; ok {
-		return ti
+	if _, ok := testSchemas[table]; !ok {
+		return nil
 	}
-	return &meta.Info{Table: table, Nrows: 100, Size: 10000}
+	return testInfoFor(table)
 }
 
 func (testTran) GetAllInfo() []*meta.Info {
 	infos := make([]*meta.Info, 0, len(testSchemas))
 	for table := range testSchemas {
-		info := meta.Info{Table: table, Nrows: 100, Size: 10000}
-		if ti, ok := testInfo[table]; ok {
-			info.Nrows, info.Size = ti.Nrows, ti.Size
-		}
-		infos = append(infos, &info)
+		infos = append(infos, testInfoFor(table))
 	}
 	return infos
 }
 
-func (testTran) GetAllSchema() []*meta.Schema {
-	schemas := make([]*meta.Schema, 0, len(testSchemas))
-	for table, schema := range testSchemas {
-		schema.Table = table
-		setFields(schema)
-		schemas = append(schemas,
-			&meta.Schema{Schema: *schema})
+// testInfoFor returns the Info for a real test table, applying any
+// testInfo override. GetInfo and GetAllInfo must agree on the same tables
+// and values, otherwise a keyed lookup disagrees with a scan.
+func testInfoFor(table string) *meta.Info {
+	info := meta.Info{Table: table, Nrows: 100, Size: 10000}
+	if ti, ok := testInfo[table]; ok {
+		info.Nrows, info.Size = ti.Nrows, ti.Size
 	}
-	return schemas
+	return &info
+}
+
+func (testTran) Schemas() iter.Seq[*meta.Schema] {
+	return func(yield func(*meta.Schema) bool) {
+		for table, schema := range testSchemas {
+			schema.Table = table
+			setFields(schema)
+			if !yield(&meta.Schema{Schema: *schema}) {
+				return
+			}
+		}
+	}
 }
 
 func setFields(schema *Schema) {
@@ -152,8 +163,8 @@ func setFields(schema *Schema) {
 	}
 }
 
-func (testTran) GetAllViews() []string {
-	return nil
+func (testTran) Views() iter.Seq2[string, string] {
+	return func(yield func(string, string) bool) {}
 }
 
 func (t testTran) GetView(table string) string {
@@ -212,7 +223,7 @@ func (t testTran) fracPos(key string, decode bool) float64 {
 	return f
 }
 
-func (t testTran) Lookup(_ string, _ int, key string) *DbRec {
+func (t testTran) Lookup(_ string, _ int, key string) Record {
 	// WARNING: assumes key columns match table columns
 	var vals []string
 	if strings.Contains(key, "\x00\x00") {
@@ -224,7 +235,7 @@ func (t testTran) Lookup(_ string, _ int, key string) *DbRec {
 	for _, v := range vals {
 		rb.AddRaw(v)
 	}
-	return &DbRec{Record: rb.Build()}
+	return rb.Build()
 }
 
 func (t testTran) Output(*Thread, string, Record) {
@@ -255,6 +266,9 @@ func (t testTran) Num() int {
 }
 
 func (t testTran) BusyAdd(string, int) {
+}
+
+func (t testTran) BusyAddScan(string, int, int) {
 }
 
 func (t testTran) Stats() stats.Stats {

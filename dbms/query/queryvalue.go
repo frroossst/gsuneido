@@ -35,128 +35,68 @@ func (n SuQueryNode) Get(_ *Thread, key Value) Value {
 }
 
 func qryBase(q Query, key Value) Value {
-	switch key {
-	case SuStr("string"):
-		return SuStr(q.String())
-	case SuStr("String"):
-		return SuStr(String(q))
-	case SuStr("nrows"):
+	switch StrOrEmpty(key) {
+	case "string":
+		return StrVal(q.String())
+	case "String":
+		return StrVal(String(q))
+	case "nrows":
 		n, _ := q.Nrows()
 		return IntVal(n)
-	case SuStr("pop"):
+	case "pop":
 		_, p := q.Nrows()
 		return IntVal(p)
-	case SuStr("fast1"):
+	case "fast1":
 		return SuBool(q.fastSingle())
-	case SuStr("nchild"):
+	case "nchild":
 		return Zero // overridden by Query1 and Query2
-	case SuStr("frac"):
+	case "frac":
 		return SuDnum{Dnum: dnum.FromFloat(q.Metrics().frac)}
-	case SuStr("fixcost"):
+	case "fixcost":
 		return IntVal(q.Metrics().fixcost)
-	case SuStr("varcost"):
+	case "varcost":
 		return IntVal(q.Metrics().varcost)
-	case SuStr("cost"):
+	case "cost":
 		m := q.Metrics()
 		return IntVal(m.fixcost + m.varcost)
-	case SuStr("costself"):
-		return IntVal(int(q.Metrics().costself))
-	case SuStr("tget"):
-		return Int64Val(int64(q.Metrics().tget))
-	case SuStr("tgetself"):
-		return Int64Val(int64(q.Metrics().tgetself))
-	case SuStr("ngets"):
-		return IntVal(int(q.Metrics().ngets))
-	case SuStr("nsels"):
-		return IntVal(int(q.Metrics().nsels))
-	case SuStr("nlooks"):
-		return IntVal(int(q.Metrics().nlooks))
+	case "costself":
+		return IntVal(q.Metrics().costself)
+	case "tget":
+		return IntVal(q.Metrics().tget)
+	case "tgetself":
+		return IntVal(q.Metrics().tgetself)
+	case "ngets":
+		return IntVal(q.Metrics().ngets)
+	case "nsels":
+		return IntVal(q.Metrics().nsels)
+	case "nlooks":
+		return IntVal(q.Metrics().nlooks)
 	}
 	return nil
 }
 
 func (tbl *Table) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("table")
-	case SuStr("name"):
-		return SuStr(tbl.name)
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("table")
+	case "name":
+		return StrVal(tbl.name)
 	}
 	return qryBase(tbl, key)
 }
 
-func (ts *Tables) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("table")
-	case SuStr("name"):
-		return SuStr("tables")
-	}
-	return qryBase(ts, key)
-}
-
-func (cs *Columns) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("table")
-	case SuStr("name"):
-		return SuStr("columns")
-	}
-	return qryBase(cs, key)
-}
-
-func (is *Indexes) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("table")
-	case SuStr("name"):
-		return SuStr("indexes")
-	}
-	return qryBase(is, key)
-}
-
-func (vs *Views) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("table")
-	case SuStr("name"):
-		return SuStr("views")
-	}
-	return qryBase(vs, key)
-}
-
-func (his *History) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("table")
-	case SuStr("name"):
-		return SuStr("history")
-	}
-	return qryBase(his, key)
-}
-
-func (st *StatsTable) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("table")
-	case SuStr("name"):
-		return SuStr("dbstats")
-	}
-	return qryBase(st, key)
-}
-
 func (no *Nothing) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("nothing")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("nothing")
 	}
 	return qryBase(no, key)
 }
 
 func (pn *ProjectNone) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("projectNone")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("projectNone")
 	}
 	return qryBase(pn, key)
 }
@@ -164,79 +104,79 @@ func (pn *ProjectNone) ValueGet(key Value) Value {
 //-------------------------------------------------------------------
 
 func query1(q Query, key Value) Value {
-	switch key {
-	case SuStr("source"):
+	switch StrOrEmpty(key) {
+	case "source":
 		return NewSuQueryNode(q.(q1i).Source())
-	case SuStr("nchild"):
+	case "nchild":
 		return One
 	}
 	return qryBase(q, key)
 }
 
 func (e *Extend) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("extend")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("extend")
 	}
 	return query1(e, key)
 }
 
 func (p *Project) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("project")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("project")
 	}
 	return query1(p, key)
 }
 
 func (r *Rename) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("rename")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("rename")
 	}
 	return query1(r, key)
 }
 
 func (sort *Sort) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("sort")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("sort")
 	}
 	return query1(sort, key)
 }
 
 func (su *Summarize) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("summarize")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("summarize")
 	}
 	return query1(su, key)
 }
 
 func (ti *TempIndex) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("tempindex")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("tempindex")
 	}
 	return query1(ti, key)
 }
 
 func (w *Where) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("where")
-	case SuStr("expr"):
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("where")
+	case "expr":
 		return w.expr
 	}
 	return query1(w, key)
 }
 
 func (v *View) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("view")
-	case SuStr("name"):
-		return SuStr(v.name)
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("view")
+	case "name":
+		return StrVal(v.name)
 	}
 	return query1(v, key)
 }
@@ -246,69 +186,69 @@ func (v *View) ValueGet(key Value) Value {
 var Two = IntVal(2)
 
 func query2(q Query, key Value) Value {
-	switch key {
-	case SuStr("source1"):
+	switch StrOrEmpty(key) {
+	case "source1":
 		return NewSuQueryNode(q.(q2i).Source())
-	case SuStr("source2"):
+	case "source2":
 		return NewSuQueryNode(q.(q2i).Source2())
-	case SuStr("nchild"):
+	case "nchild":
 		return Two
 	}
 	return qryBase(q, key)
 }
 
 func (u *Union) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("union")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("union")
 	}
 	return query2(u, key)
 }
 
 func (it *Intersect) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("intersect")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("intersect")
 	}
 	return query2(it, key)
 }
 
 func (m *Minus) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("minus")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("minus")
 	}
 	return query2(m, key)
 }
 
 func (t *Times) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("times")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("times")
 	}
 	return query2(t, key)
 }
 
 func (jn *Join) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("join")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("join")
 	}
 	return query2(jn, key)
 }
 
 func (lj *LeftJoin) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("leftjoin")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("leftjoin")
 	}
 	return query2(lj, key)
 }
 
 func (sj *SemiJoin) ValueGet(key Value) Value {
-	switch key {
-	case SuStr("type"):
-		return SuStr("semijoin")
+	switch StrOrEmpty(key) {
+	case "type":
+		return StrVal("semijoin")
 	}
 	return query2(sj, key)
 }

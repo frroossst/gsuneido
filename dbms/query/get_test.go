@@ -76,7 +76,7 @@ func TestQueryGet(t *testing.T) {
 		t.Helper()
 		var rows []Row
 		q.Rewind()
-		for row := q.Get(th, dir); row != nil; row = q.Get(th, dir) {
+		for row := q.Get(th, dir); !row.Eof(); row = q.Get(th, dir) {
 			assert.Msg("too many").That(len(rows) < 100)
 			rows = append(rows, row)
 		}
@@ -87,7 +87,7 @@ func TestQueryGet(t *testing.T) {
 	}
 	test := func(query, strategy, expected string) {
 		t.Helper()
-		tran := sizeTran{db.NewReadTran()}
+		tran := sizeTran{db.NewReadTran(AllPerms)}
 		q := ParseQuery(query, tran, nil)
 		_, hasSort := q.(*Sort)
 
@@ -101,10 +101,7 @@ func TestQueryGet(t *testing.T) {
 		assert.T(t).Msg("forward:", query).This(get(q, Next, hasSort)).Like(expected)
 		assert.T(t).Msg("reverse:", query).This(get(q, Prev, hasSort)).Like(expected)
 
-		if !strings.Contains(query, "tables") &&
-			!strings.Contains(query, "columns") &&
-			!strings.Contains(query, "indexes") &&
-			!strings.Contains(query, "summarize") {
+		if !strings.Contains(query, "summarize") {
 			simple := str(q2.Header(), q2.Simple(th), hasSort)
 			assert.T(t).Msg("simple:", query).This(simple).Like(expected)
 		}
@@ -118,9 +115,10 @@ func TestQueryGet(t *testing.T) {
 	// t.SkipNow()
 
 	test("indexes project table, columns, key",
-		"indexes project-copy table, columns, key",
+		"indexes^(table,columns) project-copy table, columns, key",
 		`columns	key	table
 		'abbrev'	true	'cus'
+		'asof'	true	'history'
 		'city'	false	'supplier'
 		'cnum'	true	'cus'
 		'date'	false	'hist'
@@ -134,12 +132,18 @@ func TestQueryGet(t *testing.T) {
 		'item'	false	'trans'
 		'item'	true	'inven'
 		'supplier'	true	'supplier'
+		'table'	true	'tables'
+		'table,column'	true	'columns'
+		'table,column'	true	'dbstats'
+		'table,columns'	true	'indexes'
 		'tnum'	true	'co'
-		'tnum'	true	'task'`)
+		'tnum'	true	'task'
+		'view_name'	true	'views'`)
 	test("columns",
-		"columns",
+		"columns^(table,column)",
 		`column	field	table
 		'abbrev'	1	'cus'
+		'asof'	0	'history'
 		'city'	2	'customer'
 		'city'	2	'supplier'
 		'cnum'	0	'cus'
@@ -174,7 +178,6 @@ func TestQueryGet(t *testing.T) {
 		'name'	1	'supplier'
 		'name'	2	'cus'
 		'name2'	1	'alias'
-		'nrows'	1	'tables'
 		'qty'	1	'inven'
 		'quantiles'	3	'dbstats'
 		'signed'	1	'co'
@@ -185,28 +188,28 @@ func TestQueryGet(t *testing.T) {
 		'table'	0	'tables'
 		'tnum'	0	'co'
 		'tnum'	0	'task'
-		'totalsize'	2	'tables'
 		'view_definition'	1	'views'
 		'view_name'	0	'views'`)
 	test("tables",
-		"tables",
-		`nrows	table	totalsize
-		0	'dbstats'	0
-		0	'views'	0
-		2	'alias'	25
-		3	'hist2'	68
-		3	'inven'	42
-		4	'co'	55
-		4	'cus'	64
-		4	'customer'	98
-		4	'dates'	52
-		4	'hist'	91
-		4	'supplier'	128
-		4	'trans'	92
-		8	'task'	95
-		16	'indexes'	0
-		16	'tables'	0
-		49	'columns'	0`)
+		"tables^(table)",
+		`table
+		'alias'
+		'co'
+		'columns'
+		'cus'
+		'customer'
+		'dates'
+		'dbstats'
+		'hist'
+		'hist2'
+		'history'
+		'indexes'
+		'inven'
+		'supplier'
+		'tables'
+		'task'
+		'trans'
+		'views'`)
 	test("customer",
 		"customer^(id)",
 		`city	id	name
@@ -323,13 +326,13 @@ func TestQueryGet(t *testing.T) {
 		'saskatoon'	'i'
 		'vancouver'	'e'`)
 	test("supplier project city",
-		"supplier^(city,supplier) project-seq city",
+		"supplier^(supplier) project-map city",
 		`city
 		'calgary'
 		'saskatoon'
 		'vancouver'`)
 	test("trans project item",
-		"trans^(item,date,id) project-seq item",
+		"trans^(date,item,id) project-map item",
 		`item
 		'disk'
 		'eraser'
@@ -757,11 +760,11 @@ func TestQueryGet(t *testing.T) {
 
 	// tempindex
 	test("tables intersect columns",
-		"columns intersect (tables tempindex(table))",
+		"tables^(table) intersect columns^(table,column)",
 		`table`)
 	test("tables minus tables",
-		"tables minus (tables tempindex(table))",
-		`nrows	table	totalsize`)
+		"tables^(table) minus tables^(table)",
+		`table`)
 
 	test("(customer project id) union (customer project id)",
 		"customer^(id) project-copy id union-merge (customer^(id) project-copy id)",

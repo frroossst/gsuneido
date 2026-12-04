@@ -31,18 +31,18 @@ func QueryLast(th *Thread, args []Value) Value {
 }
 
 func queryOne(th *Thread, args Value, dir Dir) Value {
-	row, hdr, table := th.Dbms().Get(th, args, dir)
-	if row == nil {
+	row, hdr, table, off := th.Dbms().Get(th, args, dir)
+	if row.Eof() {
 		return False
 	}
-	return SuRecordFromRow(row, hdr, table, nil) // no transaction
+	return SuRecordFromRow(row, hdr, table, nil, off) // no transaction
 }
 
 var _ = builtin(QueryEmptyQ, "(@args) :boolean")
 
 func QueryEmptyQ(th *Thread, args []Value) Value {
-	row, _, _ := th.Dbms().Get(th, args[0], Any)
-	return SuBool(row == nil)
+	row, _, _, _ := th.Dbms().Get(th, args[0], Any)
+	return SuBool(row.Eof())
 }
 
 // extractQuery does queryWhere then Args and returns the query and the args.
@@ -167,9 +167,9 @@ var _ = builtin(formatQuery, "(query :string) :string")
 
 func formatQuery(th *Thread, args []Value) Value {
 	if dbms, ok := th.Dbms().(*dbms.DbmsLocal); ok {
-		return SuStr(dbms.FormatQuery(ToStr(args[0])))
+		return StrVal(dbms.FormatQuery(ToStr(args[0]), th.Perms()))
 	}
-	return th.Dbms().Exec(th, SuObjectOf(SuStr("FormatQuery"), args[0]))
+	return th.Dbms().Exec(th, SuObjectOf(StrVal("FormatQuery"), args[0]))
 }
 
 //-------------------------------------------------------------------
@@ -202,14 +202,14 @@ var _ = staticMethod(sqs_StripSort, "(query :string) :string")
 
 func sqs_StripSort(arg Value) Value {
 	query := ToStr(arg)
-	return SuStr(qry.StripSort(query))
+	return StrVal(qry.StripSort(query))
 }
 
 var _ = staticMethod(sqs_GetSort, "(query :string) :string")
 
 func sqs_GetSort(arg Value) Value {
 	query := ToStr(arg)
-	return SuStr(qry.GetSort(query))
+	return StrVal(qry.GetSort(query))
 }
 
 var _ = staticMethod(sqs_Parse, "(parse :string) :unknown")
@@ -219,7 +219,7 @@ func sqs_Parse(th *Thread, args []Value) Value {
 	if !ok {
 		panic("Query.Parse requires a local database")
 	}
-	t := dbms.Transaction(false)
+	t := dbms.Transaction(false, th.Perms())
 	defer t.Complete()
 	query := ToStr(args[0])
 	q := qry.JustParse(t.(qry.QueryTran), query)
@@ -229,6 +229,6 @@ func sqs_Parse(th *Thread, args []Value) Value {
 var _ = staticMethod(sqs_Strategy1, "(@args) :string")
 
 func sqs_Strategy1(th *Thread, args []Value) Value {
-	_, _, s := th.Dbms().Get(th, args[0], Strat)
-	return SuStr(s)
+	_, _, s, _ := th.Dbms().Get(th, args[0], Strat)
+	return StrVal(s)
 }

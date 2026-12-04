@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/apmckinlay/gsuneido/compile/ast"
-	"github.com/apmckinlay/gsuneido/core"
 )
 
 func CallsiteCheckPass(cls *ClassObject, env TypeEnv, pctx *PassCtx) bool {
@@ -267,17 +266,12 @@ func matchParam(sig *Signature, arg *ast.Arg, index int) *Param {
 // ```
 // see compile/expression.go's argList handling.
 func isAtArg(arg *ast.Arg) bool {
-	if arg.Name == nil {
-		return false
-	}
-	if s, ok := arg.Name.(core.SuStr); ok {
-		return string(s) == "@" || string(s) == "@+1"
-	}
-	return false
+	name := arg.NameStr()
+	return name == "@" || name == "@+1"
 }
 
 // a named argument's name is a Value, not a string - `f(1: x)` parses and gives
-// Arg{Name: SuInt(1)}. The runtime matches names against the SuStr param names,
+// Arg{Name: SuInt16(1)}. The runtime matches names against the SuStr param names,
 // so a non-string name binds to no parameter. ok=false means there is nothing to
 // look up.
 func argName(arg *ast.Arg) (string, bool) {

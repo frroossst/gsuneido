@@ -43,7 +43,7 @@ var _ = addTool(toolSpec{
 		if err != nil {
 			return nil, err
 		}
-		return searchCode(library, nameRx, codeRx, caseSensitive, modified)
+		return searchCode(ctx, library, nameRx, codeRx, caseSensitive, modified)
 	},
 })
 
@@ -62,13 +62,13 @@ type codeMatch struct {
 
 const searchLimit = 100
 
-func searchCode(library, nameRx, codeRx string, caseSensitive, modified bool) (result searchCodeOutput, err error) {
+func searchCode(ctx context.Context, library, nameRx, codeRx string, caseSensitive, modified bool) (result searchCodeOutput, err error) {
 	nameRx = strings.TrimSpace(nameRx)
 	if nameRx == "" && codeRx == "" && !modified {
 		return searchCodeOutput{}, fmt.Errorf("name or code is required (unless modified is true)")
 	}
 
-	th := core.NewThread(core.MainThread)
+	th := toolThread(ctx)
 	defer th.Close()
 	allLibs := th.Dbms().Libraries()
 	library = strings.TrimSpace(library)
@@ -95,7 +95,7 @@ func searchCode(library, nameRx, codeRx string, caseSensitive, modified bool) (r
 		}
 	}
 
-	tran := th.Dbms().Transaction(false)
+	tran := th.Dbms().Transaction(false, th.Perms())
 	defer tran.Complete()
 	st := core.NewSuTran(tran, false)
 	folderCache := make(map[int]folderInfo)
@@ -105,7 +105,7 @@ func searchCode(library, nameRx, codeRx string, caseSensitive, modified bool) (r
 		clear(folderCache)
 		q := tran.Query(lib+" "+nameQuery, nil)
 		hdr := q.Header()
-		for row, _ := q.Get(th, core.Next); row != nil; row, _ = q.Get(th, core.Next) {
+		for row, _, _ := q.Get(th, core.Next); !row.Eof(); row, _, _ = q.Get(th, core.Next) {
 			if len(matches) >= searchLimit {
 				return searchCodeOutput{Matches: matches, HasMore: true}, nil
 			}
@@ -281,10 +281,10 @@ func cachedFolderInfo(th *core.Thread, tran core.ITran, st *core.SuTran, library
 }
 
 func fetchFolderInfo(th *core.Thread, tran core.ITran, st *core.SuTran, library string, num int) (folderInfo, error) {
-	folderArgs := core.SuObjectOf(core.SuStr(library))
-	folderArgs.Set(core.SuStr("num"), core.IntVal(num))
-	folder, fhdr, _ := tran.Get(th, folderArgs, core.Only)
-	if folder == nil {
+	folderArgs := core.SuObjectOf(core.StrVal(library))
+	folderArgs.Set(core.StrVal("num"), core.IntVal(num))
+	folder, fhdr, _, _ := tran.Get(th, folderArgs, core.Only)
+	if folder.Eof() {
 		return folderInfo{}, fmt.Errorf("folder not found: %d", num)
 	}
 	nameVal := folder.GetVal(fhdr, "name", th, st)

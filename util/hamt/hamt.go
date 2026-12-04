@@ -10,7 +10,7 @@ import (
 
 	"github.com/apmckinlay/gsuneido/db19/stor"
 	"github.com/apmckinlay/gsuneido/util/assert"
-	. "github.com/apmckinlay/gsuneido/util/bits"
+	. "github.com/apmckinlay/gsuneido/util/bit"
 	"github.com/apmckinlay/gsuneido/util/cksum"
 	"github.com/apmckinlay/gsuneido/util/slc"
 )
@@ -47,8 +47,10 @@ func (ht Hamt[K, E]) IsNil() bool {
 	return ht.root == nil
 }
 
-func (ht Hamt[K, E]) SameAs(ht2 Hamt[K, E]) bool {
-	return ht.root == ht2.root
+// Root returns the root node as an opaque, comparable value.
+// Two Hamts with the same root have the same contents.
+func (ht Hamt[K, E]) Root() any {
+	return ht.root
 }
 
 func (ht Hamt[K, E]) MustGet(key K) E {
@@ -415,7 +417,7 @@ func (ht Hamt[K, E]) Write(st *stor.Stor, prevOff uint64, lastMod int) uint64 {
 	off, buf := st.Alloc(size)
 	w := stor.NewWriter(buf)
 	w.Put3(size)
-	w.Put5(int64(prevOff))
+	w.Put5(int(prevOff))
 	w.Put4(int(ck))
 	for it := range ht.All() {
 		if lastMod != All || !it.IsTomb() {

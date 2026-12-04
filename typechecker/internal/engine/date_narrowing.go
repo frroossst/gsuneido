@@ -10,6 +10,7 @@ import (
 	"github.com/apmckinlay/gsuneido/core"
 )
 
+// DateNarrowingPass is a pass to narrow the types of Date() calls.
 // ```suneido
 // d = Date('#20240101')
 //
@@ -75,11 +76,7 @@ func proveDateCall(call *ast.Call) dateProof {
 		}
 		var idx int
 		if a.Name != nil {
-			name, ok := a.Name.(core.SuStr)
-			if !ok {
-				return dateUnprovable
-			}
-			idx, ok = dateArgSlot[string(name)]
+			idx, ok = dateArgSlot[a.NameStr()]
 			if !ok {
 				return dateUnprovable
 			}

@@ -10,12 +10,16 @@ import (
 	"os"
 	"strings"
 	"sync"
+
+	"github.com/apmckinlay/gsuneido/core"
 )
 
 type Agent struct {
 	client         *OpenAIClient
 	toolClient     *ToolClient
 	model          string
+	responseModel  string
+	effort         string
 	prompt         string
 	history        []Message
 	outfn          OutFn
@@ -35,7 +39,7 @@ type Agent struct {
 }
 
 // OutFn is the push callback for streaming output.
-// what is one of "user", "think", "output", "tool", "complete"
+// what is one of "user", "effort", "responseModel", "think", "output", "tool", "complete"
 // approval is non-nil when a tool call requires user approval.
 type OutFn func(what, data string, approval *ToolApproval)
 
@@ -77,9 +81,10 @@ func (a *ToolApproval) Wait(ctx context.Context) (approvalDecision, error) {
 }
 
 // NewAgent creates an agent.
+// The caller's execution context is captured before any asynchronous work.
 // prompt is optional.
-func NewAgent(baseURL, apiKey, model, prompt string, outfn OutFn, enableSandbox, disableSandbox func()) *Agent {
-	toolClient, err := NewToolClient()
+func NewAgent(parent *core.Thread, baseURL, apiKey, model, prompt string, outfn OutFn, enableSandbox, disableSandbox func()) *Agent {
+	toolClient, err := NewToolClient(parent)
 	if err != nil {
 		panic("NewAgent: " + err.Error())
 	}
@@ -100,20 +105,30 @@ func NewAgent(baseURL, apiKey, model, prompt string, outfn OutFn, enableSandbox,
 
 func (agent *Agent) resetHistory() {
 	agent.history = nil
+	agent.responseModel = ""
 	if agent.prompt != "" {
 		agent.history = append(agent.history, Message{Role: "system", Content: agent.prompt})
 	}
 }
 
-func (agent *Agent) Input(input string) {
+func (agent *Agent) Input(input string, attachments ...ContentPart) {
+	msg := Message{Role: "user", Content: input}
+	if len(attachments) > 0 {
+		msg.Parts = make([]ContentPart, 0, len(attachments)+1)
+		if input != "" {
+			msg.Parts = append(msg.Parts, ContentPart{Type: "text", Text: input})
+		}
+		msg.Parts = append(msg.Parts, attachments...)
+	}
 	agent.mu.Lock()
 	if agent.inProgress {
 		agent.mu.Unlock()
 		panic("Input: request already in progress")
 	}
 	agent.inProgress = true
+	agent.responseModel = ""
 	agent.mu.Unlock()
-	go agent.request(input)
+	go agent.request(msg)
 }
 
 // Interrupt stops the current request
@@ -145,6 +160,83 @@ func (agent *Agent) SetModel(model string) {
 		agent.logWrite("## {{ Model }}\n\n" + model + "\n\n")
 	}
 	agent.model = model
+}
+
+// GetModel returns the model currently used for requests.
+func (agent *Agent) GetModel() string {
+	agent.mu.Lock()
+	defer agent.mu.Unlock()
+	return agent.model
+}
+
+// Reasoning effort levels supported by OpenRouter.
+const (
+	EffortDefault = "default"
+	EffortNone    = "none"
+	EffortMinimal = "minimal"
+	EffortLow     = "low"
+	EffortMedium  = "medium"
+	EffortHigh    = "high"
+	EffortXHigh   = "xhigh"
+	EffortMax     = "max"
+)
+
+var efforts = map[string]bool{
+	EffortNone:    true,
+	EffortMinimal: true,
+	EffortLow:     true,
+	EffortMedium:  true,
+	EffortHigh:    true,
+	EffortXHigh:   true,
+	EffortMax:     true,
+}
+
+// normalizeEffort maps "default" to the empty provider default.
+func normalizeEffort(level string) string {
+	if level == EffortDefault {
+		return ""
+	}
+	return level
+}
+
+// effortLabel returns the level to show in the conversation,
+// using "default" when no explicit level is set.
+func effortLabel(level string) string {
+	if level == "" {
+		return EffortDefault
+	}
+	return level
+}
+
+// SetEffort sets the reasoning effort level for requests.
+// "default" or an empty level uses the provider's default.
+// Panics if a request is in progress or the level is not recognized.
+func (agent *Agent) SetEffort(level string) {
+	agent.mu.Lock()
+	defer agent.mu.Unlock()
+	if agent.inProgress {
+		panic("SetEffort: request in progress")
+	}
+	level = normalizeEffort(level)
+	if level != "" && !efforts[level] {
+		panic("SetEffort: invalid effort level: " + level)
+	}
+	agent.effort = level
+}
+
+// GetEffort returns the reasoning effort level.
+// An empty string means the provider's default.
+func (agent *Agent) GetEffort() string {
+	agent.mu.Lock()
+	defer agent.mu.Unlock()
+	return agent.effort
+}
+
+// GetResponseModel returns the model used by the provider.
+func (agent *Agent) GetResponseModel() string {
+	agent.mu.Lock()
+	defer agent.mu.Unlock()
+	return agent.responseModel
 }
 
 // LastUsage returns the token usage from the last response.
@@ -180,7 +272,7 @@ func (agent *Agent) ClearHistory() {
 }
 
 // request sends the request and streams the response to outfn
-func (agent *Agent) request(input string) {
+func (agent *Agent) request(input Message) {
 	defer func() {
 		agent.mu.Lock()
 		agent.inProgress = false
@@ -191,39 +283,42 @@ func (agent *Agent) request(input string) {
 	agent.cancel = cancel
 	defer cancel()
 
-	if agent.sandboxMode == false {
+	if !agent.sandboxMode {
 		agent.EnableSandbox()
 		agent.mu.Lock()
 		agent.sandboxMode = true
 		agent.mu.Unlock()
 	}
 
-	agent.history = append(agent.history, Message{Role: "user", Content: input})
-	agent.logMessage("user", input)
+	agent.history = append(agent.history, input)
+	agent.logMessage("user", input.Content)
+	agent.logAttachments(input)
+	agent.emitEffort()
 
 	for {
 		req := agent.buildRequest()
 
-		content, reasoning, toolCalls, err := agent.doStream(ctx, req)
+		msg, err := agent.doStream(ctx, req)
 		if err != nil {
 			agent.emit("output", "ERROR: "+err.Error())
 			agent.emit("complete", "")
 			return
 		}
+		msg.Reasoning = truncate(msg.Reasoning)
 
 		// Clear reasoning from previous assistant messages (already sent once)
 		agent.clearReasoning()
 
 		// Handle tool calls
-		if len(toolCalls) > 0 && agent.toolClient != nil {
-			agent.processToolCalls(ctx, content, reasoning, toolCalls)
+		if len(msg.ToolCalls) > 0 && agent.toolClient != nil {
+			agent.processToolCalls(ctx, msg)
 			continue // Continue the loop to get next response
 		}
 
 		// No tool calls, we're done
-		agent.history = append(agent.history,
-			Message{Role: "assistant", Content: content, Reasoning: truncate(reasoning)})
-		agent.logMessage("assistant", content)
+		agent.history = append(agent.history, msg)
+		agent.logMessage("assistant", msg.Content)
+		agent.logAnnotations(msg.Annotations)
 		agent.emit("complete", "")
 		return
 	}
@@ -265,14 +360,20 @@ func truncate(s string) string {
 
 // buildRequest creates the chat request with current history and tools
 func (agent *Agent) buildRequest() *ChatRequest {
+	agent.pruneAttachments()
 	req := &ChatRequest{
-		Model:            agent.model,
-		Messages:         agent.history,
-		IncludeReasoning: true,
+		Model:    agent.model,
+		Messages: agent.history,
+		// When an explicit reasoning effort is set, the reasoning parameter
+		// determines inclusion, so avoid the legacy include_reasoning flag.
+		IncludeReasoning: agent.effort == "",
 		Plugins: []Plugin{
 			{ID: "context-compression"},
 			{ID: "response-healing"},
 		},
+	}
+	if agent.effort != "" {
+		req.Reasoning = &Reasoning{Effort: agent.effort}
 	}
 	if agent.toolClient != nil {
 		req.Tools = agent.toolClient.GetTools()
@@ -282,29 +383,32 @@ func (agent *Agent) buildRequest() *ChatRequest {
 }
 
 // doStream performs the streaming request and returns accumulated content and reasoning
-func (agent *Agent) doStream(ctx context.Context, req *ChatRequest) (
-	content, reasoning string, toolCalls []ToolCall, err error) {
+func (agent *Agent) doStream(ctx context.Context, req *ChatRequest) (msg Message, err error) {
 
+	msg.Role = "assistant"
 	var contentBuilder, reasoningBuilder strings.Builder
 	toolCallsState := make([]*streamToolCall, 0, 2)
 	inThink := false
 
 	err = agent.client.Stream(ctx, req, func(chunk *ChatCompletionChunk) error {
+		if len(chunk.Choices) > 0 {
+			msg.Annotations = mergeAnnotations(msg.Annotations, chunk.Choices[0].Delta.Annotations)
+		}
 		return agent.handleStreamChunk(chunk, &contentBuilder, &reasoningBuilder, &toolCallsState, &inThink)
 	})
 	if err != nil {
-		return
+		return Message{}, err
 	}
 
-	toolCalls = make([]ToolCall, 0, len(toolCallsState))
+	msg.Content, msg.Reasoning = contentBuilder.String(), reasoningBuilder.String()
 	for _, st := range toolCallsState {
 		if st == nil {
 			continue
 		}
 		st.call.Function.Arguments = st.args.String()
-		toolCalls = append(toolCalls, st.call)
+		msg.ToolCalls = append(msg.ToolCalls, st.call)
 	}
-	return contentBuilder.String(), reasoningBuilder.String(), toolCalls, nil
+	return msg, err
 }
 
 type streamToolCall struct {
@@ -315,13 +419,21 @@ type streamToolCall struct {
 // handleStreamChunk processes a single streaming chunk
 func (agent *Agent) handleStreamChunk(chunk *ChatCompletionChunk, content *strings.Builder,
 	reasoning *strings.Builder, toolCallsState *[]*streamToolCall, inThink *bool) error {
-
+	responseModelNotification := ""
+	agent.mu.Lock()
+	if agent.responseModel == "" && chunk.Model != "" && chunk.Model != agent.model {
+		agent.responseModel = agent.model + " (" + chunk.Model + ")"
+		responseModelNotification = agent.responseModel
+	}
 	// Capture usage if present (typically in final chunk)
 	if chunk.Usage != nil {
-		agent.mu.Lock()
 		agent.usage = chunk.Usage
 		agent.totalCost += chunk.Usage.Cost
-		agent.mu.Unlock()
+	}
+	agent.mu.Unlock()
+	if responseModelNotification != "" {
+		agent.emit("responseModel", responseModelNotification)
+		agent.logResponseModel(responseModelNotification)
 	}
 
 	if len(chunk.Choices) == 0 {
@@ -379,55 +491,49 @@ func (agent *Agent) accumulateToolCalls(deltaToolCalls []ToolCall, toolCallsStat
 // processContentText handles the content text, tracking think blocks
 func (agent *Agent) processContentText(text string, content *strings.Builder,
 	reasoning *strings.Builder, inThink *bool) error {
-	if *inThink {
-		if idx := strings.Index(text, "</think"); idx >= 0 {
-			if idx > 0 {
-				reasoning.WriteString(text[:idx])
-				agent.emit("think", text[:idx])
+	for text != "" {
+		tag := "<think"
+		if *inThink {
+			tag = "</think"
+		}
+		idx := strings.Index(text, tag)
+		segment := text
+		if idx >= 0 {
+			segment = text[:idx]
+		}
+		if segment != "" {
+			if *inThink {
+				reasoning.WriteString(segment)
+				agent.emit("think", segment)
+			} else {
+				content.WriteString(segment)
+				agent.emit("output", segment)
 			}
-			*inThink = false
+		}
+		if idx < 0 {
+			break
+		}
+		*inThink = !*inThink
+		if !*inThink {
 			agent.flushThink()
-			return nil
 		}
-		if text == "" {
-			return nil
+		end := strings.IndexByte(text[idx:], '>')
+		if end < 0 {
+			break
 		}
-		reasoning.WriteString(text)
-		agent.emit("think", text)
-	} else if idx := strings.Index(text, "<think"); idx >= 0 {
-		if idx > 0 {
-			content.WriteString(text[:idx])
-			agent.emit("output", text[:idx])
-		}
-		*inThink = true
-		if gtIdx := strings.Index(text[idx:], ">"); gtIdx >= 0 {
-			after := text[idx+gtIdx+1:]
-			if after != "" {
-				reasoning.WriteString(after)
-				agent.emit("think", after)
-			}
-		}
-	} else if text != "" {
-		content.WriteString(text)
-		agent.emit("output", text)
+		text = text[idx+end+1:]
 	}
 	return nil
 }
 
 // processToolCalls processes tool calls and adds results to history
-func (agent *Agent) processToolCalls(ctx context.Context, content, reasoning string, toolCallsList []ToolCall) {
+func (agent *Agent) processToolCalls(ctx context.Context, assistantMsg Message) {
 	// Add assistant message with tool calls to history
-	assistantMsg := Message{
-		Role:      "assistant",
-		Content:   content,
-		Reasoning: truncate(reasoning),
-		ToolCalls: toolCallsList,
-	}
 	agent.history = append(agent.history, assistantMsg)
 	agent.logAssistantToolCalls(assistantMsg)
 
 	// Process each tool call
-	for _, tc := range toolCallsList {
+	for _, tc := range assistantMsg.ToolCalls {
 		agent.executeSingleToolCall(ctx, tc)
 	}
 }
@@ -523,6 +629,16 @@ func (*Agent) needsApproval(toolName string) bool {
 		strings.HasPrefix(toolName, "suneido_edit_")
 }
 
+// emitEffort shows the reasoning level used for the request
+// alongside the model in the conversation.
+func (agent *Agent) emitEffort() {
+	agent.mu.Lock()
+	level := agent.effort
+	agent.mu.Unlock()
+	agent.emit("effort", effortLabel(level))
+	agent.logEffort(level)
+}
+
 func (agent *Agent) emitExecToolResults(result string) {
 	output := formatExecToolOutput(result)
 	if output == "" {
@@ -540,7 +656,9 @@ func (agent *Agent) emit(what, data string) {
 		return
 	}
 	agent.flushThink()
-	data = truncate(data)
+	if what != "output" {
+		data = truncate(data)
+	}
 	if what == "tool" {
 		data = capTrailingNewlines(data, 2)
 	}

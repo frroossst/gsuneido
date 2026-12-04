@@ -41,7 +41,7 @@ func GetDiskFreeSpace(arg Value) Value {
 	if rtn == 0 {
 		panic("GetDiskFreeSpace: " + e.Error())
 	}
-	return Int64Val(n)
+	return IntVal(n)
 }
 
 type stMemoryStatusEx struct {
@@ -75,14 +75,14 @@ func CopyFile(th *Thread, args []Value) Value {
 		fromPath, err := sandboxPath("CopyFile", from)
 		if err != nil {
 			th.ReturnThrow = true
-			return SuStr("CopyFile: " + err.Error())
+			return StrCat("CopyFile: ", err.Error())
 		}
 		toPath, err := sandboxPath("CopyFile", to)
 		if err != nil {
 			th.ReturnThrow = true
-			return SuStr("CopyFile: " + err.Error())
+			return StrCat("CopyFile: ", err.Error())
 		}
-		args = []Value{SuStr(fromPath), SuStr(toPath), args[2]}
+		args = []Value{StrVal(fromPath), StrVal(toPath), args[2]}
 	}
 	rtn, _, e := syscall.SyscallN(copyFile,
 		uintptr(unsafe.Pointer(zstrArg(args[0]))),
@@ -90,7 +90,7 @@ func CopyFile(th *Thread, args []Value) Value {
 		boolArg(args[2]))
 	if rtn == 0 {
 		th.ReturnThrow = true
-		return SuStr("CopyFile: " + e.Error())
+		return StrCat("CopyFile: ", e.Error())
 	}
 	return True
 }
@@ -115,7 +115,7 @@ var setFileAttributesA = kernel32.MustFindProc("SetFileAttributesA").Addr()
 const access_denied = 5
 
 func deleteFile(filename string) error {
-	file := zstrArg(SuStr(filename))
+	file := zstrArg(StrVal(filename))
 	rtn, _, e := syscall.SyscallN(deleteFileA,
 		uintptr(unsafe.Pointer(file)))
 	if rtn == 0 && e == access_denied {

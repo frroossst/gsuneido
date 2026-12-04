@@ -96,6 +96,7 @@ func NewSummarize(src Query, hint sumHint, by, cols, ops, ons []string) *Summari
 	}
 	su := &Summarize{hint: hint, by: by, cols: cols, ops: ops, ons: ons}
 	su.source = src
+	su.checkOnColumns()
 	su.unique = hasKey(by, src.Keys(), src.Fixed())
 	// if single min or max, and on is a key, then we can give the whole row
 	su.wholeRow = su.minmax1() &&
@@ -112,6 +113,18 @@ func NewSummarize(src Query, hint sumHint, by, cols, ops, ons []string) *Summari
 	return su
 }
 
+func (su *Summarize) checkOnColumns() {
+	var missing []string
+	for _, on := range su.ons {
+		if on != "" && !slices.Contains(su.source.Columns(), on) {
+			missing = append(missing, on)
+		}
+	}
+	if len(missing) > 0 {
+		panic("summarize: nonexistent columns: " + str.Join(", ", missing))
+	}
+}
+
 func (su *Summarize) minmax1() bool {
 	return len(su.by) == 0 &&
 		len(su.ops) == 1 && (su.ops[0] == "min" || su.ops[0] == "max")
@@ -120,6 +133,11 @@ func (su *Summarize) minmax1() bool {
 func (su *Summarize) checkSummarize() {
 	checkLower(su.by)
 	checkLower(su.ons)
+	for i, col := range su.by {
+		if slices.Contains(su.by[:i], col) {
+			panic("summarize: duplicate by column: " + col)
+		}
+	}
 	if conflict := set.Intersect(su.by, su.ons); len(conflict) > 0 {
 		panic("summarize: by and on columns conflict: " + str.Join(", ", conflict))
 	}
@@ -224,8 +242,6 @@ func (su *Summarize) string2() string {
 	return sb.String()
 }
 
-const sumGrpDiv = 10 // ???
-
 func (su *Summarize) getNrows() (int, int) {
 	nr, pop := su.source.Nrows()
 	if len(su.by) == 0 {
@@ -238,10 +254,6 @@ func (su *Summarize) getNrows() (int, int) {
 
 func (su *Summarize) Updateable() string {
 	return ""
-}
-
-func (su *Summarize) SingleTable() bool {
-	return false
 }
 
 func (*Summarize) Output(*Thread, Record) {
@@ -266,7 +278,10 @@ func (su *Summarize) Transform() Query {
 func (su *Summarize) optimize(mode Mode, req Require) (Cost, Cost, any) {
 	if su.source.knowExactNrows() &&
 		len(su.by) == 0 && len(su.ops) == 1 && su.ops[0] == "count" {
-		Optimize(su.source, mode, NoneReq(0))
+		fixcost, varcost := Optimize(su.source, mode, NoneReq(0))
+		if fixcost+varcost >= impossible {
+			return impossible, impossible, nil
+		}
 		return 0, 1, &summarizeApproach{strat: sumTbl, req: NoneReq(0)}
 	}
 	seqFix, seqVar, seqApp := su.optSeq(mode, req)
@@ -353,7 +368,8 @@ func (su *Summarize) optIdx(mode Mode) (Cost, Cost, any) {
 
 func (su *Summarize) optMap(mode Mode, req Require) (Cost, Cost, any) {
 	nrows, _ := su.Nrows()
-	if req.use != ReqNone || su.hint == sumLarge ||
+	// Without grouping, seq reads the same source without the map overhead.
+	if len(su.by) == 0 || req.use != ReqNone || su.hint == sumLarge ||
 		(nrows > mapThreshold && su.hint != sumSmall) {
 		return impossible, impossible, nil
 	}
@@ -363,7 +379,7 @@ func (su *Summarize) optMap(mode Mode, req Require) (Cost, Cost, any) {
 	// unlike Project, we don't multiply by req.frac
 	// because we have to process the entire source
 	// regardless of how much the parent needs
-	mapBuild := Cost(srcNrows) * mapCost
+	mapBuild := srcNrows * mapCost
 	// since the map has to be built up front, we add it to fixcost
 	fixcost := srcFixcost + srcVarcost + mapBuild
 	return fixcost, 0, &summarizeApproach{strat: sumMap, req: srcReq}
@@ -427,13 +443,13 @@ func (su *Summarize) Rewind() {
 func (su *Summarize) Get(th *Thread, dir Dir) Row {
 	defer func(t uint64) { su.tget += tsc.Read() - t }(tsc.Read())
 	if su.state.Eof() {
-		return nil
+		return Row{}
 	}
 	for {
 		row := su.get(th, su, dir)
-		if row == nil {
+		if row.Eof() {
 			su.state = iface.Eof
-			return nil
+			return Row{}
 		}
 		su.state = iface.Within
 		if su.filter(row, th) {
@@ -445,39 +461,39 @@ func (su *Summarize) Get(th *Thread, dir Dir) Row {
 
 func getTbl(_ *Thread, su *Summarize, dir Dir) Row {
 	if su.state.Within() {
-		return nil
+		return Row{}
 	}
 	su.state = iface.Within
 	nr, _ := su.source.Nrows()
 	if nr == 0 {
-		return nil
+		return Row{}
 	}
 	var rb RecordBuilder
 	rb.Add(IntVal(nr))
-	return Row{DbRec{Record: rb.Build()}}
+	return NewRow(rb.Build())
 }
 
 func getIdx(th *Thread, su *Summarize, _ Dir) Row {
 	if su.state.Within() {
-		return nil
+		return Row{}
 	}
 	su.state = iface.Within
 	dir := Prev // max
-	if str.EqualCI(su.ops[0], "min") {
+	if str.EqualIgnoreCase(su.ops[0], "min") {
 		dir = Next
 	}
 	su.source.Rewind()
 	row := su.source.Get(th, dir)
-	if row == nil {
-		return nil
+	if row.Eof() {
+		return Row{}
 	}
 	var rb RecordBuilder
 	rb.AddRaw(row.GetRawVal(su.source.Header(), su.ons[0], th, su.st))
 	rec := rb.Build()
 	if su.wholeRow {
-		return append(row, DbRec{Record: rec})
+		return row.With(rec)
 	}
-	return Row{DbRec{Record: rec}}
+	return NewRow(rec)
 }
 
 func (su *Summarize) Lookup(th *Thread, sels Sels) Row {
@@ -492,8 +508,8 @@ func (su *Summarize) Lookup(th *Thread, sels Sels) Row {
 			}
 		}
 		srcRow := su.source.Lookup(th, bySels)
-		if srcRow == nil {
-			return nil
+		if srcRow.Eof() {
+			return Row{}
 		}
 		sums := su.newSums()
 		su.addToSums(sums, srcRow, th, su.st)
@@ -533,7 +549,7 @@ func (t *sumMapT) getMap(th *Thread, su *Summarize, dir Dir) Row {
 		t.mapPos--
 	}
 	if t.mapPos < 0 || len(t.mapList) <= t.mapPos {
-		return nil
+		return Row{}
 	}
 	row := t.mapList[t.mapPos].row
 	rr := NewRowRec(row, su.source.Header(), th, su.st)
@@ -546,7 +562,7 @@ func (t *sumMapT) getMap(th *Thread, su *Summarize, dir Dir) Row {
 		val, _ := ops[i].result()
 		rb.Add(val.(Packable))
 	}
-	return Row{DbRec{Record: rb.Build()}}
+	return NewRow(rb.Build())
 }
 
 func (su *Summarize) buildMap() []mapPair {
@@ -560,7 +576,7 @@ func (su *Summarize) buildMap() []mapPair {
 	warned := false
 	for {
 		row := su.source.Get(su.th, Next)
-		if row == nil {
+		if row.Eof() {
 			break
 		}
 		rh := rowHash{hash: hashCols(row, hdr, su.by, su.th, su.st), row: row}
@@ -617,25 +633,25 @@ func (t *sumSeqT) getSeq(th *Thread, su *Summarize, dir Dir) Row {
 		su.state = iface.Within // clear before source.Get (filter loop might call getSeq again)
 		t.sums = su.newSums()
 		t.curDir = dir
-		t.curRow = nil
+		t.curRow = Row{}
 		t.nextRow = su.source.Get(th, dir)
 	}
 
 	// if direction changes, have to skip over previous result
 	if dir != t.curDir {
-		returnedNil := t.curRow == nil // did previous call return nil?
-		if returnedNil {
-			// previous call returned nil, just get first row in new direction
+		returnedEmpty := t.curRow.Eof() // did previous call return an empty row?
+		if returnedEmpty {
+			// previous call returned an empty row, just get first row in new direction
 			su.source.Rewind()
 			t.nextRow = su.source.Get(th, dir)
 		} else {
 			// skip over previous group
-			if t.nextRow == nil {
+			if t.nextRow.Eof() {
 				su.source.Rewind()
 			}
 			for {
 				t.nextRow = su.source.Get(th, dir)
-				if t.nextRow == nil || !su.sameBy(th, su.st, t.curRow, t.nextRow) {
+				if t.nextRow.Eof() || !su.sameBy(th, su.st, t.curRow, t.nextRow) {
 					break
 				}
 			}
@@ -643,9 +659,9 @@ func (t *sumSeqT) getSeq(th *Thread, su *Summarize, dir Dir) Row {
 		t.curDir = dir
 	}
 
-	if t.nextRow == nil {
-		t.curRow = nil // mark that we're returning nil
-		return nil
+	if t.nextRow.Eof() {
+		t.curRow = Row{} // mark that we're returning an empty row
+		return Row{}
 	}
 	t.curRow = t.nextRow
 	for i := range t.sums {
@@ -654,7 +670,7 @@ func (t *sumSeqT) getSeq(th *Thread, su *Summarize, dir Dir) Row {
 	for {
 		su.addToSums(t.sums, t.nextRow, th, su.st)
 		t.nextRow = su.source.Get(th, dir)
-		if t.nextRow == nil || !su.sameBy(th, su.st, t.curRow, t.nextRow) {
+		if t.nextRow.Eof() || !su.sameBy(th, su.st, t.curRow, t.nextRow) {
 			break
 		}
 	}
@@ -709,10 +725,10 @@ func (su *Summarize) seqRow(th *Thread, curRow Row, sums []sumOp) Row {
 		val, _ := sum.result()
 		rb.Add(val.(Packable))
 	}
-	row := Row{DbRec{Record: rb.Build()}}
+	row := NewRow(rb.Build())
 	if su.wholeRow {
 		_, wholeRow := sums[0].result()
-		row = append(wholeRow, row[0])
+		row = wholeRow.With(row.Get(0))
 	}
 	return row
 }
@@ -813,7 +829,7 @@ func (sum *sumCount) add(_ string, _ Value, _ Row) {
 	sum.count++
 }
 func (sum *sumCount) result() (Value, Row) {
-	return IntVal(sum.count), nil
+	return IntVal(sum.count), Row{}
 }
 func (sum *sumCount) reset() {
 	sum.count = 0
@@ -828,7 +844,7 @@ func (sum *sumTotal) add(_ string, val Value, _ Row) {
 	sum.total = OpAdd(sum.total, val)
 }
 func (sum *sumTotal) result() (Value, Row) {
-	return sum.total, nil
+	return sum.total, Row{}
 }
 func (sum *sumTotal) reset() {
 	sum.total = Zero
@@ -845,7 +861,7 @@ func (sum *sumAverage) add(_ string, val Value, _ Row) {
 	sum.total = OpAdd(sum.total, val)
 }
 func (sum *sumAverage) result() (Value, Row) {
-	return OpDiv(sum.total, IntVal(sum.count)), nil
+	return OpDiv(sum.total, IntVal(sum.count)), Row{}
 }
 func (sum *sumAverage) reset() {
 	sum.count = 0
@@ -858,7 +874,7 @@ type sumMin struct {
 }
 
 func (sum *sumMin) add(raw string, _ Value, row Row) {
-	if sum.row == nil || raw < sum.raw {
+	if sum.row.Eof() || raw < sum.raw {
 		sum.raw, sum.row = raw, row
 	}
 }
@@ -867,7 +883,7 @@ func (sum *sumMin) result() (Value, Row) {
 }
 func (sum *sumMin) reset() {
 	sum.raw = ""
-	sum.row = nil
+	sum.row = Row{}
 }
 
 type sumMax struct {
@@ -876,7 +892,7 @@ type sumMax struct {
 }
 
 func (sum *sumMax) add(raw string, _ Value, row Row) {
-	if sum.row == nil || raw > sum.raw {
+	if sum.row.Eof() || raw > sum.raw {
 		sum.raw, sum.row = raw, row
 	}
 }
@@ -885,7 +901,7 @@ func (sum *sumMax) result() (Value, Row) {
 }
 func (sum *sumMax) reset() {
 	sum.raw = ""
-	sum.row = nil
+	sum.row = Row{}
 }
 
 type sumList map[string]struct{}
@@ -909,7 +925,7 @@ func (sum sumList) result() (Value, Row) {
 		sort.Slice(list,
 			func(i, j int) bool { return list[i].Compare(list[j]) < 0 })
 	}
-	return NewSuObject(list), nil
+	return NewSuObject(list), Row{}
 }
 func (sum sumList) reset() {
 	for k := range sum {

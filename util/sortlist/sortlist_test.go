@@ -6,7 +6,7 @@ package sortlist
 import (
 	"cmp"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"sort"
 	"strconv"
 	"testing"
@@ -14,7 +14,6 @@ import (
 	"slices"
 
 	"github.com/apmckinlay/gsuneido/util/assert"
-	"github.com/apmckinlay/gsuneido/util/bits"
 )
 
 var z = func(x int) bool { return x == 0 }
@@ -63,7 +62,7 @@ func testSorting(_ *testing.T, nb uint8, n2 uint16) {
 	}
 	bldr := NewSorting(z, lt)
 	for range n {
-		bldr.Add(1 + int(rand.Int31())) // +1 so no zeros
+		bldr.Add(1 + int(rand.Int32())) // +1 so no zeros
 	}
 	bldr.Finish()
 	bldrInorder(bldr, n)
@@ -76,7 +75,7 @@ func testUnsorted(_ *testing.T, nb uint8, n2 uint16) {
 	}
 	bldr := NewUnsorted(z)
 	for range n {
-		bldr.Add(1 + int(rand.Int31())) // +1 so no zeros
+		bldr.Add(1 + int(rand.Int32())) // +1 so no zeros
 	}
 	bldr.Finish()
 	bldr.Sort(func(x, y int) bool { return x < y })
@@ -105,7 +104,7 @@ func test(nitems int) {
 
 	bldr = NewUnsorted(z)
 	for j := 1; j <= nitems; j++ {
-		bldr.Add(int(j))
+		bldr.Add(j)
 	}
 	list = bldr.Finish()
 	assert.This(list.size).Is(nitems)
@@ -114,7 +113,7 @@ func test(nitems int) {
 
 	less := func(x int, key []string) bool {
 		y, _ := strconv.Atoi(key[0])
-		return x < int(y)
+		return x < y
 	}
 	it := list.Iter(less)
 	it.Seek([]string{"0"})
@@ -130,7 +129,7 @@ func randint() int {
 	for range 200 {
 		N++
 	}
-	return 1 + int(rand.Int31()) // +1 so no zeros
+	return 1 + int(rand.Int32()) // +1 so no zeros
 }
 
 func listInorder[T any](li List[T], nitems int, z func(x T) bool, lt func(x, y T) bool) {
@@ -188,12 +187,12 @@ func TestIterEmpty(t *testing.T) {
 func TestIterOne(t *testing.T) {
 	b := NewUnsorted(z)
 	for i := range blockSize {
-		b.Add(int(i + 1))
+		b.Add(i + 1)
 	}
 	list := b.Finish() // empty
 	less := func(x int, key []string) bool {
 		y, _ := strconv.Atoi(key[0])
-		return x < int(y)
+		return x < y
 	}
 	it := list.Iter(less)
 	it.Seek([]string{"0"})
@@ -204,12 +203,12 @@ func TestIterOne(t *testing.T) {
 func TestIter(t *testing.T) {
 	b := NewSorting(z, lt)
 	for j := 1; j <= 10; j++ {
-		b.Add(int(j))
+		b.Add(j)
 	}
 	list := b.Finish()
 	less := func(x int, key []string) bool {
 		y, _ := strconv.Atoi(key[0])
-		return x < int(y)
+		return x < y
 	}
 	const eof = -1
 	it := list.Iter(less)
@@ -219,7 +218,7 @@ func TestIter(t *testing.T) {
 			assert.Msg(expected, "should be eof").That(it.Eof())
 		} else {
 			assert.Msg(expected, "should not be eof").That(!it.Eof())
-			assert.This(it.Cur()).Is(int(expected))
+			assert.This(it.Cur()).Is(expected)
 		}
 	}
 	testNext := func(expected int) { it.Next(); t.Helper(); test(expected) }
@@ -261,12 +260,12 @@ func TestIter(t *testing.T) {
 func TestIterSeek(t *testing.T) {
 	b := NewSorting(z, lt)
 	for j := 2; j <= 20; j += 2 {
-		b.Add(int(j))
+		b.Add(j)
 	}
 	list := b.Finish()
 	less := func(x int, key []string) bool {
 		y, _ := strconv.Atoi(key[0])
-		return x < int(y)
+		return x < y
 	}
 	it := list.Iter(less)
 	it.Seek([]string{"5"})
@@ -300,17 +299,9 @@ func mksimple() []int {
 	for range nitems {
 		slice = append(slice, randint())
 	}
-	sort.Sort(uint64Slice(slice))
+	slices.Sort(slice)
 	return slice
 }
-
-type uint64Slice []int
-
-func (p uint64Slice) Len() int { return len(p) }
-
-func (p uint64Slice) Less(i, j int) bool { return p[i] < p[j] }
-
-func (p uint64Slice) Swap(i, j int) { p[i], p[j] = p[j], p[i] }
 
 //-------------------------------------------------------------------
 
@@ -460,7 +451,7 @@ func (li *merged) Add(x int) {
 func (li *merged) sortMerge() {
 	bi := len(li.blocks) - 1
 	// fmt.Printf("bi %b\n", bi)
-	sort.Sort(ablock2{block: li.blocks[bi], n: blockSize})
+	slices.Sort(li.blocks[bi][:])
 	for mergeSize := 1; bi&mergeSize == mergeSize; mergeSize <<= 1 {
 		li.merge(mergeSize)
 	}
@@ -556,26 +547,6 @@ func (li *merged) alloc() *block[int] {
 	return new(block[int])
 }
 
-// ablock handles sorting a possibly partial block
-type ablock2 struct {
-	*block[int]
-	n int
-}
-
-func (ab ablock2) Len() int {
-	return ab.n
-}
-
-func (ab ablock2) Swap(i, j int) {
-	b := ab.block
-	b[i], b[j] = b[j], b[i]
-}
-
-func (ab ablock2) Less(i, j int) bool {
-	b := ab.block
-	return b[i] < b[j]
-}
-
 //-------------------------------------------------------------------
 
 type conc struct {
@@ -625,7 +596,7 @@ func (li *conc) worker() {
 func (li *conc) sortMerge(nb int) {
 	bi := nb - 1
 	// fmt.Printf("sortMerge bi %b\n", bi)
-	sort.Sort(ablock2{block: li.blocks[bi], n: blockSize})
+	slices.Sort(li.blocks[bi][:])
 	for mergeSize := 1; bi&mergeSize == mergeSize; mergeSize <<= 1 {
 		li.merge(nb, mergeSize)
 	}
@@ -737,8 +708,9 @@ func BenchmarkLarge(b *testing.B) {
 	b.Run("random", func(b *testing.B) {
 		for b.Loop() {
 			bldr := NewSorting(z, lt)
-			for i := range size {
-				bldr.Add(1 + int(bits.Cycle(uint64(i), uint64(size))))
+			rnd := rand.New(rand.NewPCG(1, 1))
+			for range size {
+				bldr.Add(1 + rnd.IntN(size))
 			}
 			bldr.Finish()
 			b.SetBytes(size * 8)

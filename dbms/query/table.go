@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	. "github.com/apmckinlay/gsuneido/core"
+	"github.com/apmckinlay/gsuneido/db19"
 	"github.com/apmckinlay/gsuneido/db19/index"
 	"github.com/apmckinlay/gsuneido/db19/index/iface"
 	"github.com/apmckinlay/gsuneido/db19/index/ixkey"
@@ -19,24 +20,8 @@ import (
 	"github.com/apmckinlay/gsuneido/util/tsc"
 )
 
-func NewTable(t QueryTran, name string) Query {
-	var tbl Query
-	switch name {
-	case "tables":
-		tbl = &Tables{}
-	case "columns":
-		tbl = &Columns{}
-	case "indexes":
-		tbl = &Indexes{}
-	case "views":
-		tbl = &Views{}
-	case "history":
-		tbl = &History{}
-	case "dbstats":
-		tbl = &StatsTable{}
-	default:
-		tbl = &Table{name: name}
-	}
+func NewTable(t QueryTran, name string) *Table {
+	tbl := &Table{name: name}
 	tbl.SetTran(t)
 	return tbl
 }
@@ -99,13 +84,21 @@ func (tbl *Table) Name() string {
 }
 
 func (tbl *Table) SetTran(t QueryTran) {
-	tbl.tran = t
-	tbl.schema = t.GetSchema(tbl.name)
-	if tbl.schema == nil {
+	schema := t.GetSchema(tbl.name)
+	if schema == nil {
 		panic("nonexistent table: " + tbl.name)
 	}
+	if tbl.tran != t {
+		t.CheckPerm(tbl.name, PermRead)
+	}
+	tbl.tran = t
+	// Update transactions can mutate info without changing its pointer.
 	tbl.info = t.GetInfo(tbl.name)
 	tbl.rowSiz.Set(tbl.getRowSize())
+	if schema == tbl.schema {
+		return
+	}
+	tbl.schema = schema
 
 	cols := make([]string, 0, len(tbl.schema.Columns)+len(tbl.schema.Derived))
 	for _, col := range tbl.schema.Columns {
@@ -114,12 +107,13 @@ func (tbl *Table) SetTran(t QueryTran) {
 		}
 	}
 	for _, col := range tbl.schema.Derived {
-		cols = append(cols, str.UnCapitalize(col))
+		cols = append(cols, str.Uncapitalize(col))
 	}
 	tbl.header = NewHeader([][]string{tbl.schema.Columns}, cols)
 
 	idxs := make([][]string, 0, len(tbl.schema.Indexes))
 	keys := make([][]string, 0, 1)
+	tbl.singleton = false
 	for i := range tbl.schema.Indexes {
 		ix := &tbl.schema.Indexes[i]
 		idxs = append(idxs, ix.Fields)
@@ -148,7 +142,7 @@ func (tbl *Table) getRowSize() int {
 	if tbl.info.Nrows == 0 {
 		return 0
 	}
-	return int(tbl.info.Size) / tbl.info.Nrows
+	return tbl.info.Size / tbl.info.Nrows
 }
 
 func (tbl *Table) Transform() Query {
@@ -160,42 +154,68 @@ func (tbl *Table) Fixed() Fixed {
 }
 
 func (tbl *Table) Updateable() string {
+	if db19.IsSystemTable(tbl.name) {
+		return ""
+	}
 	return tbl.name
 }
 
-func (tbl *Table) SingleTable() bool {
-	switch tbl.name {
-	case "tables", "columns", "indexes":
-		return false
-	}
-	return true
+// modeNotSupported reports whether the table is a virtual schema table.
+// These are materialized per transaction, so a cursor cannot use them.
+func (tbl *Table) modeNotSupported(mode Mode) bool {
+	return mode == CursorMode && db19.IsSchemaTable(tbl.name)
 }
 
-const ( // ???
-	tableFast  = 150
-	tableSlow  = 300
-	tableLarge = 4_000_000
-	colsBias   = 5
-)
-
 func (tbl *Table) optimize(mode Mode, req Require) (Cost, Cost, any) {
-	if tbl.singleton || req.use == ReqNone {
-		return tbl.costFor(tbl.indexes[0], mode, req)
+	if tbl.modeNotSupported(mode) {
+		return impossible, impossible, nil
 	}
+	if tbl.singleton || req.use == ReqNone {
+		index := tbl.indexes[0]
+		return 0, tbl.costFor(index, req),
+			tableApproach{index: index, mode: mode}
+	}
+	// trackIndexUsage is deliberately called in optimize
+	// (i.e. for each approach strategy considered)
+	// to make it insensitive to the current physical index
+	// and its resulting approach strategy.
+	// Only tracking the chosen approach strategy e.g. in SetApproach
+	// tends to lock in the current physical index.
+	tbl.trackIndexUsage(req)
 	best := newBest[[]string]()
 	for i, idx := range tbl.indexes {
 		if req.use == ReqUnique && !tbl.uniqueForLookup(i) {
 			continue
 		}
 		if req.SatisfiedBy(idx) {
-			f, v, _ := tbl.costFor(idx, mode, req)
-			best.update(f, v, idx)
+			v := tbl.costFor(idx, req)
+			best.update(0, v, idx)
 		}
 	}
 	if best.none() {
 		return impossible, impossible, nil
 	}
-	return best.fixcost, best.varcost, tableApproach{index: best.data, mode: mode}
+	return 0, best.varcost, tableApproach{index: best.data, mode: mode}
+}
+
+const smallTable = 16 * 1024
+
+func (tbl *Table) trackIndexUsage(req Require) {
+	if req.use == ReqUnique ||
+		tbl.info.Size < smallTable ||
+		len(tbl.indexes) == 1 ||
+		len(req.cols) == 0 {
+		return
+	}
+	nrows := int(req.frac * float32(tbl.info.Nrows))
+	if nrows <= 2 {
+		return
+	}
+	for i, idx := range tbl.indexes {
+		if req.SatisfiedBy(idx) {
+			tbl.tran.BusyAddScan(tbl.name, i, nrows)
+		}
+	}
 }
 
 // uniqueForLookup returns whether a Lookup on this index yields at most one row.
@@ -205,21 +225,53 @@ func (tbl *Table) uniqueForLookup(i int) bool {
 	return tbl.schema.Indexes[i].Mode != 'u'
 }
 
-func (tbl *Table) costFor(index []string, mode Mode, req Require) (Cost, Cost, any) {
-	rowCost := tableFast
-	if tbl.info.Size > tableLarge && !slices.Equal(index, tbl.indexes[0]) {
-		rowCost = tableSlow
+func (tbl *Table) costFor(index []string, req Require) Cost {
+	result := 0
+	if req.use == ReqUnique {
+		assert.That(req.frac == 0)
+	} else {
+		isPhysicalOrder := slices.Equal(index, tbl.indexes[0])
+		cost := scanCost(tbl.info.Nrows, tbl.info.Size, isPhysicalOrder)
+		// prefer indexes with fewer columns
+		cost += tbl.info.Nrows * len(index) * tableColCost
+		result = Cost(float64(req.frac) * float64(cost))
 	}
-	rowCost += len(index) * colsBias
-	varcost := tbl.info.Nrows * rowCost
-	result := Cost(float64(req.frac) * float64(varcost))
 	if req.nseeks > 0 {
-		idxi := slc.IndexFn(tbl.indexes, index, slices.Equal)
-		if idxi != -1 {
-			result += Cost(req.nseeks) * tbl.lookupCostI(idxi)
+		if i := slc.IndexFn(tbl.indexes, index, slices.Equal); i != -1 {
+			result += Cost(req.nseeks) * tbl.lookupCostI(i)
 		}
 	}
-	return 0, result, tableApproach{index: index, mode: mode}
+	return result
+}
+
+// scanCost is the cost to iterate an entire table.
+// It is based on BenchmarkTableGetCost
+func scanCost(tableRows, tableBytes int, isPhysicalOrder bool) Cost {
+	if tableRows <= 0 || tableBytes <= 0 {
+		return 0
+	}
+
+	recordSize := float64(tableBytes) / float64(tableRows)
+
+	// 1. Sequential base cost per row (scales with record size).
+	rowCost := scanBaseCost + (scanRowCost * recordSize)
+
+	// 2. Cold random access penalties
+	if !isPhysicalOrder {
+		// Cold baseline: un-prefetched DRAM line pulls on small tables
+		// (~2.5x physical)
+		coldFloor := scanColdBaseCost + (scanColdRowCost * recordSize)
+
+		// Cache spill penalty:
+		// TLB page-walks and DRAM row conflicts as table outgrows 16 MiB
+		mm := float64(tableBytes * tableBytes)
+		penaltyFactor := mm / (mm + (cacheMidpointBytes * cacheMidpointBytes))
+		dramSpill := penaltyFactor *
+			(scanSpillBaseCost + (scanSpillRowCost * recordSize))
+		rowCost += coldFloor + dramSpill
+	}
+
+	return tableRows * int(rowCost)
 }
 
 func (tbl *Table) setApproach(req Require, approach any, _ QueryTran) {
@@ -266,7 +318,10 @@ func (tbl *Table) lookupCost(idx []string) Cost {
 
 func (tbl *Table) lookupCostI(i int) Cost {
 	var levels int
-	if tbl.info.Indexes == nil { // tests
+	if db19.IsSchemaTable(tbl.name) {
+		// schema tables are materialized in memory, not btrees
+		levels = 1
+	} else if tbl.info.Indexes == nil { // tests
 		levels = 1
 		if tbl.info.Nrows > 100 {
 			levels = 2
@@ -274,7 +329,7 @@ func (tbl *Table) lookupCostI(i int) Cost {
 	} else {
 		levels = tbl.info.Indexes[i].BtreeLevels()
 	}
-	return levels*800 - 300 // empirical
+	return tableLookupCost(levels)
 }
 
 // execution --------------------------------------------------------
@@ -309,10 +364,10 @@ func (tbl *Table) LookupRaw(key string) Row {
 	// a non-empty key is fine since Fields2 is only appended to empty entries
 	assert.That(tbl.schema.Indexes[tbl.iIndex].Mode != 'u' || key != "")
 	rec := tbl.tran.Lookup(tbl.name, tbl.iIndex, key)
-	if rec == nil {
-		return nil
+	if rec == "" {
+		return Row{}
 	}
-	return Row{*rec}
+	return NewRow(rec)
 }
 
 func (tbl *Table) Output(th *Thread, rec Record) {
@@ -326,10 +381,11 @@ func (tbl *Table) Rewind() {
 }
 
 func (tbl *Table) Get(_ *Thread, dir Dir) Row {
-	return tbl.GetFilter(dir, nil)
+	return tbl.GetFilter(dir, nil, nil)
 }
 
-func (tbl *Table) GetFilter(dir Dir, filter func(key string) bool) Row {
+func (tbl *Table) GetFilter(dir Dir, offFilter func(uint64) bool,
+	keyFilter func(key string, off uint64) bool) Row {
 	defer func(t uint64) { tbl.tget += tsc.Read() - t }(tsc.Read())
 	tbl.ensureIter()
 	for {
@@ -339,23 +395,23 @@ func (tbl *Table) GetFilter(dir Dir, filter func(key string) bool) Row {
 			tbl.iter.Next(tbl.tran)
 		}
 		if tbl.iter.Eof() {
-			return nil
+			return Row{}
 		}
-		var off uint64
-		if filter != nil {
-			key, o := tbl.iter.Cur()
-			if !filter(key) {
+		off := tbl.iter.CurOff()
+		if offFilter != nil && !offFilter(off) {
+			continue
+		}
+		if keyFilter != nil {
+			key, _ := tbl.iter.Cur() // allocates key string
+			if !keyFilter(key, off) {
 				continue
 			}
-			off = o
-		} else {
-			off = tbl.iter.CurOff()
 		}
-		rec := tbl.tran.GetRecord(off)
-		row := Row{DbRec{Record: rec, Off: off}}
+		rec := tbl.iter.GetRecord(tbl.tran)
+		row := NewRow(rec)
 		if tbl.singleton &&
 			!singletonFilter(tbl.header, row, tbl.sels) {
-			return nil
+			return Row{}
 		}
 		tbl.ngets++
 		return row
@@ -479,9 +535,8 @@ func (tbl *Table) Simple(*Thread) []Row {
 		if tbl.iter.Eof() {
 			break
 		}
-		off := tbl.iter.CurOff()
-		rec := tbl.tran.GetRecord(off)
-		row := Row{DbRec{Record: rec, Off: off}}
+		rec := tbl.iter.GetRecord(tbl.tran)
+		row := NewRow(rec)
 		rows = append(rows, row)
 		assert.That(len(rows) < maxSimple)
 	}

@@ -19,17 +19,32 @@ import (
 	"github.com/apmckinlay/gsuneido/util/slc"
 )
 
+func TestActionOffsets(t *testing.T) {
+	db := heapDb()
+	defer db.Close()
+	db.adm("create tmp (a) key(a)")
+	db.act("insert {a: 1} into tmp")
+	ut := db.NewUpdateTran(AllPerms)
+	defer ut.Abort()
+	assert.T(t).This(DoAction(nil, ut, "update tmp set a = a + 1")).Is(1)
+	rows := ParseQuery("tmp", ut, nil).Simple(nil)
+	assert.T(t).This(len(rows)).Is(1)
+	assert.T(t).This(rows[0].GetVal(SimpleHeader([]string{"a"}), "a", nil, nil)).Is(IntVal(2))
+	assert.T(t).This(DoAction(nil, ut, "delete tmp")).Is(1)
+	assert.T(t).This(len(ParseQuery("tmp", ut, nil).Simple(nil))).Is(0)
+}
+
 func TestKeys(t *testing.T) {
 	test := func(query, expected string) {
 		t.Helper()
 		q := ParseQuery(query, testTran{}, nil)
 		assert.T(t).This(idxsToS(q.Keys())).Is(expected)
 	}
-	test("tables", "table")
-	test("columns", "table+column")
-	test("columns rename column to col", "table+col")
-	test("tables extend x=1,b=2", "table")
-	test("tables intersect tables", "table")
+	test("table", "a")
+	test("comp", "a+b+c")
+	test("comp rename c to z", "a+b+z")
+	test("table extend x=1, y=2", "a")
+	test("table intersect table", "a")
 	test("abc intersect bcd", "b, c")
 	test("hist project item, cost", "item+cost")
 	test("hist2 project date, item", "date")
@@ -126,7 +141,7 @@ func TestForeignKeyDeleteCascade(t *testing.T) {
 }
 
 func queryAll(db *db19.Database, query string) string {
-	tran := sizeTran{db.NewReadTran()}
+	tran := sizeTran{db.NewReadTran(AllPerms)}
 	q := ParseQuery(query, tran, nil)
 	q, _, _ = Setup(q, ReadMode, tran)
 	// fmt.Println(format(0, q, 0))
@@ -138,7 +153,7 @@ func queryAll2(q Query) string {
 	sep := ""
 	var sb strings.Builder
 	th := &Thread{}
-	for row := q.Get(th, Next); row != nil; row = q.Get(th, Next) {
+	for row := q.Get(th, Next); !row.Eof(); row = q.Get(th, Next) {
 		sb.WriteString(sep)
 		sb.WriteString(row2str(hdr, row))
 		sep = " | "
@@ -148,7 +163,7 @@ func queryAll2(q Query) string {
 
 // row2str does not include "" values
 func row2str(hdr *Header, row Row) string {
-	if row == nil {
+	if row.Eof() {
 		return "nil"
 	}
 	cols := slices.Clone(hdr.Columns)
@@ -157,7 +172,7 @@ func row2str(hdr *Header, row Row) string {
 	sep := ""
 	for _, col := range cols {
 		val := row.GetVal(hdr, col, nil, nil)
-		if val != EmptyStr {
+		if !IsEmptyStr(val) {
 			fmt.Fprint(&sb, sep, col, "=", AsStr(val))
 			sep = " "
 		}
@@ -201,14 +216,12 @@ func TestExtendAllRules(*testing.T) {
 	MakeSuTran = func(qt QueryTran) *SuTran { return nil }
 	db := testDb()
 	defer db.Close()
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery("cus extend Foo, n=1, Bar", tran, nil)
 	q, _, _ = Setup(q, ReadMode, tran)
-	assert.That(!q.SingleTable())
 	assert.This(len(q.Header().Fields)).Is(2)
 	q = ParseQuery("cus extend Foo, Bar", tran, nil)
 	q, _, _ = Setup(q, ReadMode, tran)
-	assert.That(q.SingleTable())
 	assert.This(len(q.Header().Fields)).Is(1)
 }
 
@@ -242,7 +255,7 @@ func TestWhereLowerIndex(t *testing.T) {
 	act(db, "insert {a: '6', b: '7'} into t1")
 	act(db, "insert {a: '7', b: '7'} into t1")
 	db.Persist()
-	rt := db.NewReadTran()
+	rt := db.NewReadTran(AllPerms)
 	q := ParseQuery("t1 where b_lower! = '8'", rt, nil)
 	q, _, _ = Setup(q, ReadMode, rt)
 	assert.T(t).This(String(q)).Is("t1^(b_lower!,a) where b_lower! is '8'")
@@ -278,22 +291,22 @@ func TestLookupOnSingleton(t *testing.T) {
 	defer db.Close()
 	MakeSuTran = func(qt QueryTran) *SuTran { return nil }
 	doAdmin(db, "create tmp (a,b,c) key()")
-	tbl := NewTable(db.NewReadTran(), "tmp")
+	tbl := NewTable(db.NewReadTran(AllPerms), "tmp")
 	hdr := tbl.Header()
 
 	sels := Sels{{"a", Pack(IntVal(1))}, {"b", Pack(IntVal(2))}}
 	row := lookup(tbl, sels, nil, nil)
-	assert.T(t).This(row).Is(nil)
+	assert.T(t).That(row.Eof())
 
 	act(db, "insert {a: 1, b: 2, c: 3} into tmp")
-	tbl = NewTable(db.NewReadTran(), "tmp")
+	tbl = NewTable(db.NewReadTran(AllPerms), "tmp")
 	// existent row
 	row = lookup(tbl, sels, nil, nil)
 	assert.T(t).This(row2str(hdr, row)).Is("a=1 b=2 c=3")
 	// nonexistent row
 	sels = Sels{{"a", Pack(IntVal(3))}, {"b", Pack(IntVal(4))}}
 	row = lookup(tbl, sels, nil, nil)
-	assert.T(t).This(row).Is(nil)
+	assert.T(t).That(row.Eof())
 }
 
 func TestSingleton(t *testing.T) {
@@ -305,21 +318,21 @@ func TestSingleton(t *testing.T) {
 	doAdmin(db, "create tmp (a,b) key(a) key(b)")
 	act(db, "insert { a: 1, b: 2 } into tmp")
 	act(db, "insert { a: 3, b: 4 } into tmp")
-	tran := sizeTran{db.NewReadTran()}
+	tran := sizeTran{db.NewReadTran(AllPerms)}
 	q := ParseQuery("tmp where a = 3", tran, nil)
 	q = setupIndex(q, ReadMode, tran, []string{"b"})
 	assert.This(String(q)).Is("tmp^(a) where*1 a is 3") // singleton
 	// reading by a, but singleton so we can Select/Lookup on b
-	bsels := Sels{{"b", Pack(SuInt(4))}}
+	bsels := Sels{{"b", Pack(SuInt16(4))}}
 	q.Select(bsels)
 	assert.This(queryAll2(q)).Is("a=3 b=4")
 	hdr := q.Header()
 	assert.This(row2str(hdr, q.Lookup(nil, bsels))).Is("a=3 b=4")
 
-	bsels = Sels{{"b", Pack(SuInt(2))}}
+	bsels = Sels{{"b", Pack(SuInt16(2))}}
 	q.Select(bsels)
 	assert.This(queryAll2(q)).Is("")
-	assert.This(q.Lookup(nil, bsels)).Is(nil)
+	assert.That(q.Lookup(nil, bsels).Eof())
 }
 
 func TestWhereSplitBug(t *testing.T) {
@@ -420,6 +433,51 @@ func (q *TestQop) fastSingle() bool { // override Nothing
 	return false
 }
 
+func TestReqsForTimes(t *testing.T) {
+	test := func(n1, n2 int, req, expected1, expected2 Require) {
+		t.Helper()
+		src1 := &QueryMock{ColumnsResult: []string{"a"}, NrowsN: n1}
+		src2 := &QueryMock{ColumnsResult: []string{"x"}, NrowsN: n2}
+		req1, req2 := reqsForTimes(src1, src2, req)
+		assert.T(t).This(req1).Is(expected1)
+		assert.T(t).This(req2).Is(expected2)
+	}
+	test(4, 8, NoneReq(.5), NoneReq(.5), NoneReq(2))
+	test(4, 8, OrderReq([]string{"a"}, .5),
+		OrderReq([]string{"a"}, .5), NoneReq(2))
+	test(4, 8, GroupReq([]string{"a"}, .5, 3),
+		GroupReq([]string{"a"}, .5, 3), NoneReq(2))
+	test(0, 8, NoneReq(.5), NoneReq(1), NoneReq(.125))
+	test(4, 0, NoneReq(.5), NoneReq(.25), NoneReq(1))
+	test(0, 0, NoneReq(.5), NoneReq(1), NoneReq(1))
+	test(4, 0, GroupReq([]string{"a"}, .5, 3),
+		GroupReq([]string{"a"}, .25, 3), NoneReq(1))
+	unique := UniqueReq([]string{"a", "x"}, 3)
+	test(4, 8, unique, UniqueReq([]string{"a"}, 3), UniqueReq([]string{"x"}, 3))
+	test(0, 8, unique, UniqueReq([]string{"a"}, 3), UniqueReq([]string{"x"}, 3))
+	test(4, 0, unique, UniqueReq([]string{"a"}, 3), UniqueReq([]string{"x"}, 3))
+	test(0, 0, unique, UniqueReq([]string{"a"}, 3), UniqueReq([]string{"x"}, 3))
+}
+
+func TestTimesLookupEmpty(t *testing.T) {
+	db := heapDb()
+	defer db.Close()
+	db.adm("create tmp1 (a) key(a)")
+	db.adm("create tmp2 (x) key(x)")
+	test := func(query string) {
+		t.Helper()
+		tran := db.NewReadTran(AllPerms)
+		q := ParseQuery(query, tran, nil)
+		q, _, _ = SetupReq(q, ReadMode, tran, UniqueReq([]string{"a", "x"}, 1))
+		assert.T(t).That(q.Lookup(nil, Sels{{"a", Pack(One)}, {"x", Pack(One)}}).Eof())
+	}
+	test("tmp1 times tmp2")
+	db.act("insert { a: 1 } into tmp1")
+	db.act("insert { a: 2 } into tmp1")
+	test("tmp1 times tmp2")
+	test("tmp2 times tmp1")
+}
+
 func TestTimesLookup(t *testing.T) {
 	db := db19.CreateDb(stor.HeapStor(8192))
 	db19.StartConcur(db, 50*time.Millisecond)
@@ -432,12 +490,12 @@ func TestTimesLookup(t *testing.T) {
 	act(db, "insert { x: 5, y: 6 } into tmp2")
 	act(db, "insert { x: 7, y: 8 } into tmp2")
 
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery("tmp1 times tmp2", tran, nil)
 	req := UniqueReq([]string{"a", "x"}, 1)
 	q, _, _ = SetupReq(q, ReadMode, tran, req)
 	test := func(a, x int, expected string) {
-		sels := Sels{{"a", Pack(SuInt(a))}, {"x", Pack(SuInt(x))}}
+		sels := Sels{{"a", Pack(SuInt16(a))}, {"x", Pack(SuInt16(x))}}
 		row := q.Lookup(nil, sels)
 		assert.T(t).This(fmt.Sprint(row)).Is(expected)
 	}
@@ -456,7 +514,7 @@ func TestWhereMatchOnUniqueIndexWithEmptyFields(t *testing.T) {
 	db.act("insert { k: 2, u: '', data: 'second' } into tmp")
 	db.act("insert { k: 3, u: 'x', data: 'third' } into tmp")
 
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery("tmp where u =~ 'x'", tran, nil)
 	q, _, _ = Setup(q, ReadMode, tran)
 
@@ -470,7 +528,7 @@ func TestSummarizeWhere(t *testing.T) {
 	MakeSuTran = func(qt QueryTran) *SuTran { return nil }
 	doAdmin(db, "create tmp (a, b) key(a) key(b)")
 	for i := range 1000 {
-		t := db.NewUpdateTran()
+		t := db.NewUpdateTran(AllPerms)
 		var rb RecordBuilder
 		rb.Add(IntVal(i))
 		rb.Add(IntVal(i))
@@ -479,7 +537,7 @@ func TestSummarizeWhere(t *testing.T) {
 	}
 	db.Persist() // flush to btree so RangeFrac works
 	strategy := func(query string) string {
-		rt := db.NewReadTran()
+		rt := db.NewReadTran(AllPerms)
 		q := ParseQuery(query, rt, nil)
 		q, _, _ = Setup(q, ReadMode, rt)
 		return String(q)

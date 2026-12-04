@@ -17,7 +17,8 @@ import (
 	tok "github.com/apmckinlay/gsuneido/compile/tokens"
 	. "github.com/apmckinlay/gsuneido/core"
 	"github.com/apmckinlay/gsuneido/util/assert"
-	"github.com/apmckinlay/gsuneido/util/bits"
+	"github.com/apmckinlay/gsuneido/util/bit"
+	"github.com/apmckinlay/gsuneido/util/dbg"
 	"github.com/apmckinlay/gsuneido/util/set"
 	"github.com/apmckinlay/gsuneido/util/slc"
 	"github.com/apmckinlay/gsuneido/util/str"
@@ -88,7 +89,7 @@ func FuzzRandom(f *testing.F) {
 }
 
 func TestFuzzRandomDebug(t *testing.T) {
-	fuzzRandomRunner.Run(t, 181, 161)
+	fuzzRandomRunner.Run(t, 823, 761)
 }
 
 func TestFuzzRandom(t *testing.T) {
@@ -109,6 +110,7 @@ func TestFuzzRandom(t *testing.T) {
 func fuzzRandom(ft *FT) Query {
 	builders := []func(*FT) Query{
 		fuzzTable,
+		fuzzSchema,
 		fuzzProject,
 		fuzzRename,
 		fuzzExtend,
@@ -183,6 +185,28 @@ func TestFuzzTable(t *testing.T) {
 }
 
 //-------------------------------------------------------------------
+// go test -run '^$' -fuzz=FuzzSchema ./dbms/query
+
+var fuzzSchemaRunner = fuzzRunner{build: fuzzSchema}
+
+func FuzzSchema(f *testing.F) {
+	fuzzSchemaRunner.Fuzz(f)
+}
+
+func TestFuzzSchema(t *testing.T) {
+	fuzzSchemaRunner.Test(t)
+}
+
+// fuzzSchema builds a virtual schema table [db19/schema.go], excluding history
+func fuzzSchema(ft *FT) Query {
+	// build a random table so the schema tables have some content and the
+	// read transaction is set up
+	ft.NewFuzzTable()
+	names := []string{"tables", "columns", "indexes", "views", "dbstats"}
+	return NewTable(ft.rt, random(names, ft.rnd))
+}
+
+//-------------------------------------------------------------------
 // go test -run '^$' -fuzz=FuzzProject ./dbms/query
 
 var fuzzProjectRunner = fuzzRunner{build: fuzzProject}
@@ -254,10 +278,10 @@ func randomProjectCols(rnd *rand.Rand, srcCols []string, indexes [][]string,
 			prefixLen := 1 + rnd.IntN(len(index))
 			return index[:prefixLen]
 		}
-		// Fall through to original random selection
+		// Fall through to random selection
 	}
 
-	// 80% of the time, use original random selection (or when index is empty)
+	// 80% of the time, use random selection (or when index is empty)
 	n := 1 + rnd.IntN(len(srcCols)) // 1 to all columns
 	perm := rnd.Perm(len(srcCols))
 	cols := make([]string, 0, n)
@@ -437,6 +461,13 @@ func randomSummarize(rnd *rand.Rand, srcCols []string, indexes [][]string) (by, 
 		}
 	}
 
+	// wholeRow: a single min/max with no 'by' returns the whole source record,
+	// so its default output column name must not collide with a source column
+	wholeRowConflict := func(op, on string) bool {
+		return (op == "min" || op == "max") &&
+			slices.Contains(srcCols, defaultColName(op, on))
+	}
+
 	nops := 1 + rnd.IntN(3)
 	cols = make([]string, nops)
 	ops = make([]string, nops)
@@ -447,19 +478,17 @@ func randomSummarize(rnd *rand.Rand, srcCols []string, indexes [][]string) (by, 
 	if len(by) == 0 && len(indexes) > 0 && rnd.IntN(10) == 0 {
 		// Find the first column of an index for sumIdx
 		for _, idx := range indexes {
-			if len(idx) > 0 {
-				cols = make([]string, 1)
-				ops = make([]string, 1)
-				ons = make([]string, 1)
-				if rnd.IntN(2) == 0 {
-					ops[0] = "min"
-				} else {
-					ops[0] = "max"
-				}
-				ons[0] = idx[0]
-				cols[0] = "" // use default name
-				return
+			if len(idx) == 0 {
+				continue
 			}
+			op := "min"
+			if rnd.IntN(2) != 0 {
+				op = "max"
+			}
+			if wholeRowConflict(op, idx[0]) {
+				continue
+			}
+			return by, []string{""}, []string{op}, []string{idx[0]}
 		}
 	}
 	if len(by) == 0 && rnd.IntN(7) == 0 {
@@ -482,9 +511,16 @@ func randomSummarize(rnd *rand.Rand, srcCols []string, indexes [][]string) (by, 
 		}
 		pool := []pair(nil)
 		add := func(op, on string) {
-			if _, ok := bySet[defaultColName(op, on)]; !ok {
-				pool = append(pool, pair{op, on})
+			name := defaultColName(op, on)
+			if _, ok := bySet[name]; ok {
+				return
 			}
+			// wholeRow (only when by is empty) carries the source columns, so
+			// a min/max output column must not collide with a source column
+			if len(by) == 0 && wholeRowConflict(op, on) {
+				return
+			}
+			pool = append(pool, pair{op, on})
 		}
 		add("count", "")
 		for _, op := range sumOps {
@@ -681,23 +717,23 @@ func newCompatibleQS(ft *FT) (Query, Query) {
 
 	// keep the original columns on both to ensure indexes are valid
 	// and add some new ones
-	b1.columns = slices.Clip(b.columns)
-	i := len(b.columns)
+	b1.colflds = slices.Clip(b.colflds)
+	i := len(b.colflds)
 	for range rnd.IntN(7) {
 		col := "c" + strconv.Itoa(i)
-		b1.columns = append(b1.columns, col)
+		b1.colflds = append(b1.colflds, col)
 		i++
 	}
-	addExtraData(rnd, b1.data, b.columns, b1.columns)
+	addExtraData(rnd, b1.data, b.colflds, b1.colflds)
 
-	b2.columns = slices.Clip(b.columns)
-	i = len(b.columns)
+	b2.colflds = slices.Clip(b.colflds)
+	i = len(b.colflds)
 	for range rnd.IntN(7) {
 		col := "c" + strconv.Itoa(i)
-		b2.columns = append(b2.columns, col)
+		b2.colflds = append(b2.colflds, col)
 		i++
 	}
-	addExtraData(rnd, b2.data, b.columns, b2.columns)
+	addExtraData(rnd, b2.data, b.colflds, b2.colflds)
 
 	q1, q2 := b1.finish(), b2.finish()
 
@@ -751,10 +787,15 @@ func addExtraData(rnd *rand.Rand, data [][]string, baseCols, allCols []string) {
 }
 
 func makeAllColsKey(b *buildFT) {
-	// exclude rule columns since they can't be part of a key (they're derived)
-	cols := make([]string, 0, len(b.columns))
-	for _, col := range b.columns {
-		if !slices.Contains(b.ruleCols, col) {
+	// columns() is logical (no "-", derived uncapitalized). Exclude derived
+	// (rule) columns since they can't be part of a key.
+	ruleCols := make([]string, len(b.ruleCols))
+	for i, c := range b.ruleCols {
+		ruleCols[i] = str.Uncapitalize(c)
+	}
+	cols := make([]string, 0, len(b.colflds))
+	for _, col := range b.columns() {
+		if !slices.Contains(ruleCols, col) {
 			cols = append(cols, col)
 		}
 	}
@@ -842,7 +883,7 @@ func newFuzzJoin(ft *FT) (Query, Query, []string) {
 	var by []string
 	switch rnd.IntN(4) {
 	case 0: // 1:1
-		b1nc := len(b1.columns)
+		b1nc := len(b1.colflds)
 		key := joinBy(rnd, b1, b2)
 		by = key
 		addKey(rnd, b1, key)
@@ -864,7 +905,7 @@ func newFuzzJoin(ft *FT) (Query, Query, []string) {
 		if len(b1.data) < len(b2.data) {
 			b1, b2 = b2, b1
 		}
-		b1nc := len(b1.columns)
+		b1nc := len(b1.colflds)
 		by = joinBy(rnd, b1, b2)
 		addKey(rnd, b1, by)
 
@@ -901,12 +942,12 @@ func newFuzzJoin(ft *FT) (Query, Query, []string) {
 		b2.indexes = append(b2.indexes, by)
 	}
 	// Sometimes add a shared rule column to exercise rule-in-by paths.
-	// The column name is capitalized (Jr) so it's derived (not stored),
-	// but Table.Columns() returns it uncapitalized (jr), so by uses "jr".
+	// The column name is capitalized (Jr) so it's derived (not stored);
+	// columns() uncapitalizes it (jr) to match Table.Columns(), so by uses "jr".
 	if rnd.IntN(4) == 0 {
 		ruleCol := "Jr"
-		b1.columns = append(b1.columns, ruleCol)
-		b2.columns = append(b2.columns, ruleCol)
+		b1.colflds = append(b1.colflds, ruleCol)
+		b2.colflds = append(b2.colflds, ruleCol)
 		b1.ruleCols = append(b1.ruleCols, ruleCol)
 		b2.ruleCols = append(b2.ruleCols, ruleCol)
 		by = append(by, "jr")
@@ -938,8 +979,8 @@ func joinBy(rnd *rand.Rand, b1 *buildFT, b2 *buildFT) []string {
 	for i := range cols {
 		cols[i] = "j" + strconv.Itoa(i)
 	}
-	b1.columns = append(b1.columns, cols...)
-	b2.columns = append(b2.columns, cols...)
+	b1.colflds = append(b1.colflds, cols...)
+	b2.colflds = append(b2.colflds, cols...)
 	return cols
 }
 
@@ -947,7 +988,7 @@ func joinBy(rnd *rand.Rand, b1 *buildFT, b2 *buildFT) []string {
 func addKey(rnd *rand.Rand, b *buildFT, key []string) {
 	x := uint16(rnd.Int())
 	for i := range b.data {
-		x = bits.Shuffle16(x) // shuffle ensures unique key values
+		x = bit.Shuffle16(x) // shuffle ensures unique key values
 		n := x
 		for k := range key {
 			// split n (a unique value) over the columns of the key
@@ -1159,6 +1200,10 @@ func composeFuzzExtend(ft *FT, qs Query) Query {
 	cols := make([]string, n)
 	exprs := make([]ast.Expr, n)
 	qcols := qs.Columns()
+	// Don't reference a rule column that depends on another column: the
+	// Extend stores it as a forward ref, and a later project could drop that
+	// dependency, leaving the rule (and the extend column) uncomputable.
+	// Constant-only rules are fine because they need no dependency.
 	for i := range n {
 		for j := 0; ; j++ {
 			name := "x" + strconv.Itoa(i)
@@ -1170,11 +1215,16 @@ func composeFuzzExtend(ft *FT, qs Query) Query {
 				break
 			}
 		}
-		if ft.rnd.IntN(2) == 0 && len(qcols) > 0 {
-			exprs[i] = &ast.Ident{Name: random(qcols, ft.rnd)}
-		} else {
-			exprs[i] = &ast.Constant{Val: IntVal(ft.rnd.IntN(1000))}
+		if ft.rnd.IntN(2) == 0 {
+			if k := slc.RandIndexFunc(ft.rnd, qcols, func(col string) bool {
+				_, depends := ft.ruleDeps[col]
+				return !depends
+			}); k != -1 {
+				exprs[i] = &ast.Ident{Name: qcols[k]}
+				continue
+			}
 		}
+		exprs[i] = &ast.Constant{Val: IntVal(ft.rnd.IntN(1000))}
 	}
 	return NewExtend(qs, cols, exprs)
 }
@@ -1202,9 +1252,10 @@ func fuzzQuery(t *testing.T, q Query, ft *FT) {
 	if len(indexes) == 0 || isEmptyKey(indexes) {
 		use = ReqNone
 	} else if use == ReqUnique {
-		keyIdxs := keyIndexes(q)
-		if len(keyIdxs) > 0 {
-			index = random(keyIdxs, ft.rnd)
+		if i := slc.RandIndexFunc(ft.rnd, indexes, func(ix []string) bool {
+			return slices.ContainsFunc(q.Keys(), func(k []string) bool { return set.Equal(ix, k) })
+		}); i != -1 {
+			index = indexes[i]
 		} else {
 			// fallback to all columns since this must contain a key
 			index = q.Columns()
@@ -1299,18 +1350,6 @@ type fuzzCtx struct {
 	th  *Thread
 }
 
-func keyIndexes(q Query) [][]string {
-	var keyIndexes [][]string
-	for _, index := range q.Indexes() {
-		for _, key := range q.Keys() {
-			if set.Equal(index, key) {
-				keyIndexes = append(keyIndexes, index)
-			}
-		}
-	}
-	return keyIndexes
-}
-
 func (fc *fuzzCtx) testRandomGet(qh *QueryHash, sels Sels) {
 	// Get all rows using Next first to establish correct iteration order
 	fc.q.Rewind()
@@ -1354,13 +1393,9 @@ func (fc *fuzzCtx) testRandomGet(qh *QueryHash, sels Sels) {
 	history := ""
 	nsteps := min(100, len(nextRows)*3)
 	for i := range nsteps {
-		// Occasionally add a Select to reset indexed flag for projMap
+		// Occasionally redo the Select to reset the indexed flag for projMap
 		if fc.rnd.IntN(20) == 0 { // 5% chance
-			if sels == nil {
-				fc.q.Select(nil) // this also rewinds
-			} else {
-				fc.q.Rewind()
-			}
+			fc.q.Select(sels) // this also rewinds
 			data.rewind()
 		}
 
@@ -1375,14 +1410,14 @@ func (fc *fuzzCtx) testRandomGet(qh *QueryHash, sels Sels) {
 		expectedRow := data.get(dir)
 		row := fc.q.Get(fc.th, dir)
 
-		if expectedRow == nil && row != nil {
+		if expectedRow.Eof() && !row.Eof() {
 			fc.t.Fatalf("random walk step %d: %c from %v: expected nil, got row\nhistory %s",
 				i, dir, pos, history)
-		} else if expectedRow != nil && row == nil {
+		} else if !expectedRow.Eof() && row.Eof() {
 			fc.t.Log(fc.q)
 			fc.t.Fatalf("random walk step %d: %c from %v: expected row, got nil\nhistory %s",
 				i, dir, pos, history)
-		} else if expectedRow != nil && row != nil {
+		} else if !expectedRow.Eof() && !row.Eof() {
 			if !fc.hdr.EqualRows(row, expectedRow, nil, nil) {
 				fc.t.Fatalf("random walk step %d: %c from %v: row mismatch\nhistory %s",
 					i, dir, pos, history)
@@ -1403,7 +1438,7 @@ func getAllRows(q Query, dir Dir, th *Thread) []Row {
 	var rows []Row
 	for {
 		row := q.Get(th, dir)
-		if row == nil {
+		if row.Eof() {
 			break
 		}
 		rows = append(rows, row)
@@ -1420,11 +1455,11 @@ func (fc *fuzzCtx) testCursorPatterns(nextRows []Row) {
 	check := func(name string, row, expected Row) {
 		t := fc.t
 		t.Helper()
-		if expected == nil && row != nil {
+		if expected.Eof() && !row.Eof() {
 			t.Fatalf("%s: expected nil, got row", name)
-		} else if expected != nil && row == nil {
+		} else if !expected.Eof() && row.Eof() {
 			t.Fatalf("%s: expected row, got nil", name)
-		} else if expected != nil && row != nil {
+		} else if !expected.Eof() && !row.Eof() {
 			if !fc.hdr.EqualRows(row, expected, nil, nil) {
 				t.Fatalf("%s: row mismatch", name)
 			}
@@ -1444,10 +1479,10 @@ func (fc *fuzzCtx) testCursorPatterns(nextRows []Row) {
 	if n > 0 {
 		check("Next,Prev: N", row, nextRows[0])
 	} else {
-		check("Next,Prev: N (empty)", row, nil)
+		check("Next,Prev: N (empty)", row, Row{})
 	}
 	row = fc.q.Get(fc.th, Prev) // should be nil - nothing before first
-	check("Next,Prev: P", row, nil)
+	check("Next,Prev: P", row, Row{})
 
 	// Pattern 2: Rewind, Prev, Next - Prev from rewind goes to last, then Next should be nil
 	if n > 0 {
@@ -1455,7 +1490,7 @@ func (fc *fuzzCtx) testCursorPatterns(nextRows []Row) {
 		row = fc.q.Get(fc.th, Prev) // last row
 		check("Prev,Next: P", row, nextRows[n-1])
 		row = fc.q.Get(fc.th, Next) // should be nil - nothing after last
-		check("Prev,Next: N", row, nil)
+		check("Prev,Next: N", row, Row{})
 	}
 	// Pattern 3: Rewind, Prev, Prev, Next, Next
 	if n >= 2 {
@@ -1467,7 +1502,7 @@ func (fc *fuzzCtx) testCursorPatterns(nextRows []Row) {
 		row = fc.q.Get(fc.th, Next) // back to last (n-1)
 		check("PPNN: N1", row, nextRows[n-1])
 		row = fc.q.Get(fc.th, Next) // should be nil
-		check("PPNN: N2", row, nil)
+		check("PPNN: N2", row, Row{})
 	}
 
 	// Pattern 4: Rewind, Next, Next, Prev, Prev
@@ -1480,7 +1515,7 @@ func (fc *fuzzCtx) testCursorPatterns(nextRows []Row) {
 		row = fc.q.Get(fc.th, Prev) // back to first (0)
 		check("NNPP: P1", row, nextRows[0])
 		row = fc.q.Get(fc.th, Prev) // should be nil
-		check("NNPP: P2", row, nil)
+		check("NNPP: P2", row, Row{})
 	}
 
 	// Pattern 5: Next to end, past end (nil), then Prev
@@ -1492,9 +1527,9 @@ func (fc *fuzzCtx) testCursorPatterns(nextRows []Row) {
 			check("ToEnd: N"+strconv.Itoa(i), row, nextRows[i])
 		}
 		row = fc.q.Get(fc.th, Next) // past end
-		check("ToEnd: N-past", row, nil)
+		check("ToEnd: N-past", row, Row{})
 		row = fc.q.Get(fc.th, Prev) // plain stick: should be nil
-		check("ToEnd: P", row, nil)
+		check("ToEnd: P", row, Row{})
 	}
 
 	// Pattern 6: Prev to beginning, past beginning (nil), then Next
@@ -1506,9 +1541,9 @@ func (fc *fuzzCtx) testCursorPatterns(nextRows []Row) {
 			check("ToBegin: P"+strconv.Itoa(n-1-i), row, nextRows[i])
 		}
 		row = fc.q.Get(fc.th, Prev) // past beginning
-		check("ToBegin: P-past", row, nil)
+		check("ToBegin: P-past", row, Row{})
 		row = fc.q.Get(fc.th, Next) // plain stick: should be nil
-		check("ToBegin: N", row, nil)
+		check("ToBegin: N", row, Row{})
 	}
 
 	// Pattern 7: Rewind, Next, Prev, Next - plain stick at eof after Prev
@@ -1517,9 +1552,9 @@ func (fc *fuzzCtx) testCursorPatterns(nextRows []Row) {
 		row = fc.q.Get(fc.th, Next) // first
 		check("NPN: N1", row, nextRows[0])
 		row = fc.q.Get(fc.th, Prev) // nil
-		check("NPN: P", row, nil)
+		check("NPN: P", row, Row{})
 		row = fc.q.Get(fc.th, Next) // plain stick: nil
-		check("NPN: N2", row, nil)
+		check("NPN: N2", row, Row{})
 	}
 
 	// Pattern 8: Rewind, Prev, Next, Prev - plain stick at eof after Next
@@ -1528,9 +1563,9 @@ func (fc *fuzzCtx) testCursorPatterns(nextRows []Row) {
 		row = fc.q.Get(fc.th, Prev) // last
 		check("PNP: P1", row, nextRows[n-1])
 		row = fc.q.Get(fc.th, Next) // nil
-		check("PNP: N", row, nil)
+		check("PNP: N", row, Row{})
 		row = fc.q.Get(fc.th, Prev) // plain stick: nil
-		check("PNP: P2", row, nil)
+		check("PNP: P2", row, Row{})
 	}
 
 	// Reset for subsequent tests
@@ -1621,19 +1656,21 @@ func (fc *fuzzCtx) testNonExistentSelect(allRows []Row, hdr *Header, index []str
 	for range 10 {
 		// If there are no rows, use a dummy row sized to match hdr.Fields.
 		// This avoids panics when hdr.Fields references derived records (e.g. Extend).
-		srcRow := make(Row, len(hdr.Fields))
+		srcRow := NilsRow(len(hdr.Fields))
 		if len(allRows) > 0 {
 			srcRow = random(allRows, fc.rnd)
 		}
 		sels := fc.indexSelectCriteria(srcRow, hdr, index)
-		sels[fc.rnd.IntN(len(sels))].val = "nonexistent"
+		sels[fc.rnd.IntN(len(sels))].val = nonexistent
 		fc.q.Select(sels)
-		if fc.q.Get(fc.th, Next) != nil {
+		if !fc.q.Get(fc.th, Next).Eof() {
 			fc.t.Fatal("non-existent select returned a row")
 		}
 		fc.q.Select(nil) // clear select
 	}
 }
+
+var nonexistent = Pack(SuStr("nonexistent"))
 
 //-------------------------------------------------------------------
 
@@ -1651,13 +1688,14 @@ func (fc *fuzzCtx) testRandomLookups(index []string, allRows []Row) {
 		sels := makeSels(hdr, srcRow, lookupCols, fc.th, nil)
 		if fc.rnd.IntN(2) == 0 {
 			result := lookup(fc.q, sels, fc.th, nil)
-			if result == nil {
+			if result.Eof() {
 				PrintTableInfo(fc.q)
 				for k, v := range fc.ft.rules {
 					fmt.Println(k, "=", v)
 				}
 				fmt.Println("srcRow", RowStr(hdr, srcRow))
 				fmt.Println("sels", sels)
+				dbg.PrintStack()
 				fc.t.Fatal("lookup returned nil for existing key")
 			}
 			assert.That(rowsEqual(result, srcRow, hdr, cols))
@@ -1667,12 +1705,12 @@ func (fc *fuzzCtx) testRandomLookups(index []string, allRows []Row) {
 			if srcRow.GetRaw(hdr, lookupCols[r]) == "" {
 				sels[r].val = sels[r].col + "_" + strconv.Itoa(fc.rnd.IntN(100))
 			} else if fc.rnd.IntN(2) == 1 {
-				sels[r].val = "nonexistent"
+				sels[r].val = nonexistent
 			} else {
 				sels[r].val = ""
 			}
 			result := lookup(fc.q, sels, fc.th, nil)
-			if result != nil {
+			if !result.Eof() {
 				if exists(hdr, allRows, fc.th, sels) {
 					continue
 				}
@@ -1684,7 +1722,7 @@ func (fc *fuzzCtx) testRandomLookups(index []string, allRows []Row) {
 
 func exists(hdr *Header, allRows []Row, th *Thread, sels Sels) bool {
 	for _, row := range allRows {
-		if lookupFilter(hdr, row, sels, th, nil) != nil {
+		if !lookupFilter(hdr, row, sels, th, nil).Eof() {
 			return true
 		}
 	}

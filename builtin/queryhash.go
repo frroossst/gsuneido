@@ -16,13 +16,13 @@ func QueryHash(th *Thread, args []Value) Value {
 		/* CHECKQUERY SUPPRESS: UNION NOT DISJOINT */
 		/* CHECKQUERY SUPPRESS: JOIN MANY TO MANY */`
 	details := ToBool(args[1])
-	tran := th.Dbms().Transaction(false)
+	tran := th.Dbms().Transaction(false, th.Perms())
 	defer tran.Complete()
 	q := tran.Query(query, nil)
 	// fmt.Println(q.Strategy(true))
 	qh := qry.NewQueryHasher(q.Header()).CheckDups()
 
-	for row, _ := q.Get(th, Next); row != nil; row, _ = q.Get(th, Next) {
+	for row, _, _ := q.Get(th, Next); !row.Eof(); row, _, _ = q.Get(th, Next) {
 		qh.Row(row)
 	}
 	return qh.Result(details)

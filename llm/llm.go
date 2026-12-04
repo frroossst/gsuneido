@@ -4,13 +4,17 @@
 // Package llm provides a simple interface for OpenAI-compatible endpoints.
 package llm
 
+import "encoding/json"
+
 // Message represents a single message in a conversation.
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	Reasoning  string     `json:"reasoning,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Role        string            `json:"role"`
+	Content     string            `json:"content"`
+	Parts       []ContentPart     `json:"-"`
+	Reasoning   string            `json:"reasoning,omitempty"`
+	ToolCalls   []ToolCall        `json:"tool_calls,omitempty"`
+	ToolCallID  string            `json:"tool_call_id,omitempty"`
+	Annotations []json.RawMessage `json:"annotations,omitempty"`
 }
 
 // StreamOptions controls streaming behavior.
@@ -23,6 +27,12 @@ type Plugin struct {
 	ID string `json:"id"`
 }
 
+// Reasoning controls reasoning/thinking token usage for models that support it.
+// Effort is one of "none", "minimal", "low", "medium", "high", "xhigh", or "max".
+type Reasoning struct {
+	Effort string `json:"effort,omitempty"`
+}
+
 // ChatRequest represents a chat completion request.
 type ChatRequest struct {
 	Model            string         `json:"model"`
@@ -32,6 +42,7 @@ type ChatRequest struct {
 	Stream           bool           `json:"stream,omitempty"`
 	StreamOptions    *StreamOptions `json:"stream_options,omitempty"`
 	IncludeReasoning bool           `json:"include_reasoning,omitempty"`
+	Reasoning        *Reasoning     `json:"reasoning,omitempty"`
 	Tools            []Tool         `json:"tools,omitempty"`
 	ToolChoice       any            `json:"tool_choice,omitempty"`
 	Plugins          []Plugin       `json:"plugins,omitempty"`
@@ -90,9 +101,10 @@ type ChunkChoice struct {
 
 // DeltaMessage represents the delta content in a streaming chunk.
 type DeltaMessage struct {
-	Role             string     `json:"role,omitempty"`
-	Content          string     `json:"content,omitempty"`
-	ReasoningContent string     `json:"reasoning_content,omitempty"`
-	Reasoning        string     `json:"reasoning,omitempty"`
-	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	Role             string            `json:"role,omitempty"`
+	Content          string            `json:"content,omitempty"`
+	ReasoningContent string            `json:"reasoning_content,omitempty"`
+	Reasoning        string            `json:"reasoning,omitempty"`
+	ToolCalls        []ToolCall        `json:"tool_calls,omitempty"`
+	Annotations      []json.RawMessage `json:"annotations,omitempty"`
 }

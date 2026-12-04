@@ -29,8 +29,9 @@ type Meta struct {
 	// WARNING: do NOT modify the items from the hash tables.
 	// To modify an item, Get it, copy it, modify it, then Put the new version.
 	// Unfortunately, Go does not have any way to enforce this.
-	schema hamt.Chain[string, *Schema]
-	info   hamt.Chain[string, *Info]
+	schema        hamt.Chain[string, *Schema]
+	info          hamt.Chain[string, *Info]
+	schemaVersion uint64 // in-memory only; orders successive schema snapshots
 }
 
 func (m *Meta) Cksum() uint32 {
@@ -54,8 +55,16 @@ func (m *Meta) Mutable() *Meta {
 	return &ov2
 }
 
-func (m *Meta) SameSchemaAs(m2 *Meta) bool {
-	return m.schema.Hamt.SameAs(m2.schema.Hamt)
+// SchemaKey returns an opaque, comparable value identifying the schema version.
+// It is used for schema equality checks and as a cache key.
+func (m *Meta) SchemaKey() any {
+	return m.schema.Root()
+}
+
+// SchemaVersion orders schema snapshots derived from the same loaded Meta.
+// It is not persisted and is unchanged by data commits.
+func (m *Meta) SchemaVersion() uint64 {
+	return m.schemaVersion
 }
 
 // GetRoInfo returns read-only Info for the table or nil if not found
@@ -123,6 +132,9 @@ func (m *Meta) Views() iter.Seq2[string, string] {
 func (m *Meta) Infos() iter.Seq[*Info] {
 	return func(yield func(*Info) bool) {
 		m.info.All()(func(info *Info) bool {
+			if ti, ok := m.difInfo[info.Table]; ok {
+				info = ti
+			}
 			return info.IsTomb() || yield(info)
 		})
 	}
@@ -135,6 +147,7 @@ func (m *Meta) Put(ts *Schema, ti *Info) *Meta {
 	schema := m.schema.Mutable()
 	schema.Put(ts)
 	cp.schema.Hamt = schema.Freeze()
+	cp.schemaVersion++
 	if ti != nil {
 		ti.lastMod = m.info.Clock
 		info := m.info.Mutable()
@@ -211,6 +224,7 @@ func (mu *metaUpdate) freeze() *Meta {
 	cp := *mu.meta
 	if mu.schema != (SchemaHamt{}) {
 		cp.schema.Hamt = mu.schema.Freeze()
+		cp.schemaVersion++
 	}
 	if mu.info != (InfoHamt{}) {
 		cp.info.Hamt = mu.info.Freeze()
@@ -227,7 +241,10 @@ func (mu *metaUpdate) validate() {
 		if !ts.isTable() {
 			return true
 		}
-		ts.Check(mu.getSchema)
+		ts.Check(func(table string) *Schema {
+			target, _ := mu.schema.Get(table)
+			return target
+		})
 		return true
 	})
 }
@@ -299,6 +316,7 @@ func (m *Meta) Ensure(a *schema.Schema, store *stor.Stor) ([]schema.Index, *Meta
 	newDer := set.Difference(a.Derived, ts.Derived)
 	createDerived(ts, newDer)
 	createIndexes(ts, ti, newIdxs, store)
+	schema.CheckUniqueIndexes(ts.Table, newIdxs, ts.Indexes)
 	ac := &schema.Schema{Table: a.Table, Indexes: newIdxs}
 	if ti.Nrows == 0 {
 		newIdxs = nil
@@ -508,6 +526,7 @@ func (m *Meta) AlterCreate(ac *schema.Schema, store *stor.Stor) *Meta {
 	createColumns(ts, ac.Columns)
 	createDerived(ts, ac.Derived)
 	createIndexes(ts, ti, ac.Indexes, store)
+	schema.CheckUniqueIndexes(ts.Table, ac.Indexes, ts.Indexes)
 	m.setFkeyIIndex(ts)
 	mu := newMetaUpdate(m)
 	mu.putSchema(ts)
@@ -580,8 +599,11 @@ func (m *Meta) setFkeyIIndex(ts *Schema) {
 			} else {
 				target = m.GetRoSchema(fk.Table)
 			}
-			j := target.IIndex(fk.Columns)
-			fk.IIndex = j
+			if target == nil {
+				panic("can't create foreign key to nonexistent table: " +
+					ts.Table + " -> " + fk.Table)
+			}
+			fk.IIndex = target.IIndex(fk.Columns)
 		}
 	}
 }
@@ -793,7 +815,7 @@ func dropColumn(ts *Schema, col string) bool {
 	if inIndex(ts, col) {
 		return false // can't drop if used by index
 	}
-	ucol := str.UnCapitalize(col)
+	ucol := str.Uncapitalize(col)
 	ccol := str.Capitalize(col)
 	if slices.Contains(ts.Columns, ucol) {
 		ts.Columns = slc.Replace1(ts.Columns, ucol, "-")

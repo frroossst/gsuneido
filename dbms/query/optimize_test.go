@@ -48,6 +48,22 @@ func TestOptimize(t *testing.T) {
 		"comp^(a,b,c) where a is 1 tempindex(c,b)")
 	test("comp where a=1 and b=2 and c=3 sort c, a, b",
 		"comp^(a,b,c) where*1 a is 1 and b is 2 and c is 3")
+	test("cus leftjoin task",
+		"cus^(cnum) leftjoin 1:n by(cnum) (task^(tnum) tempindex(cnum))")
+	test("task leftjoin cus",
+		"task^(tnum) leftjoin n:1 by(cnum) cus^(cnum)")
+	test("customer union customer",
+		"customer^(id) union-merge customer^(id)")
+	test("customer join customer",
+		"customer^(id) join 1:1 by(id,name,city) customer^(id)")
+	test("supplier union supplier",
+		"supplier^(supplier) union-merge supplier^(supplier)")
+	test("supplier join supplier",
+		"supplier^(supplier) join 1:1 by(supplier,name,city) supplier^(supplier)")
+	test("hist2 union hist2",
+		"hist2^(date) union-merge hist2^(date)")
+	test("hist2 join hist2",
+		"hist2^(date) join 1:1 by(date,item,id,cost) (hist2^(date) tempindex(date))")
 
 	test("supplier",
 		"supplier^(supplier)")
@@ -109,14 +125,14 @@ func TestOptimize(t *testing.T) {
 	test("supplier where supplier > 1 sort city",
 		"supplier^(city,supplier) where supplier > 1")
 	test("supplier where supplier > 9 sort city",
-		"supplier^(city,supplier) where supplier > 9")
+		"supplier^(city,supplier) where+(supplier) supplier > 9")
 
 	test("table project a",
 		"table^(a) project-copy a")
 	test("table project a sort a",
 		"table^(a) project-copy a")
 	test("abc project a",
-		"abc^(a,b) project-seq a")
+		"abc^(b) project-map a")
 	test("comp project b",
 		"comp^(a,b,c) project-map b")
 	test("comp where a is 1 and b is 2 project c",

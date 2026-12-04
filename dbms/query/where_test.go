@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,10 +15,158 @@ import (
 
 	"github.com/apmckinlay/gsuneido/compile/ast"
 	. "github.com/apmckinlay/gsuneido/core"
+	"github.com/apmckinlay/gsuneido/core/trace"
+	"github.com/apmckinlay/gsuneido/db19"
 	"github.com/apmckinlay/gsuneido/db19/index/ixkey"
+	"github.com/apmckinlay/gsuneido/db19/meta"
 	"github.com/apmckinlay/gsuneido/db19/stats"
 	"github.com/apmckinlay/gsuneido/util/assert"
 )
+
+type scanTran struct {
+	QueryTran
+	scans map[int]int
+	table string
+}
+
+func (t *scanTran) BusyAdd(string, int) {
+}
+
+func (t *scanTran) BusyAddScan(table string, index, cost int) {
+	t.table = table
+	t.scans[index] += cost
+}
+
+func TestWhere_scanBusy(t *testing.T) {
+	db := heapDb()
+	defer db.Close()
+	db.adm("create t (a,b,c,d) key(a) index(b) index(c)")
+	for i := range 100 {
+		db.act(fmt.Sprintf("insert {a: %d, b: %d} into t", i, i))
+	}
+	rt := db.NewReadTran(AllPerms)
+	defer rt.Abort()
+	// fake a table size large enough to be worth tracking
+	tran := &scanTran{QueryTran: sizeTran{QueryTran: rt}, scans: make(map[int]int)}
+	test := func(expr string, req Require, expected ...int) {
+		t.Helper()
+		clear(tran.scans)
+		q := ParseQuery("t where "+expr, tran, nil)
+		q, _, _ = SetupReq(q, CursorMode, tran, req)
+		w := q.(*Where)
+		assert.T(t).This(len(tran.scans)).Is(len(expected))
+		// independently compute the estimated rows the scans should avoid
+		var nrows int
+		if len(expected) > 0 {
+			minFrac := 1.0
+			for _, isel := range w.idxSels {
+				minFrac = min(minFrac, isel.indexRangeFrac)
+			}
+			assert.T(t).Msg(expr).This(w.minFrac).Is(minFrac)
+			nrows = int(float64(req.frac) * minFrac * float64(w.tbl.info.Nrows))
+			assert.T(t).Msg(expr).That(nrows > 2)
+		}
+		for i, cost := range tran.scans {
+			assert.T(t).Msg(expr).This(tran.table).Is("t")
+			assert.T(t).Msg(expr).That(slices.Contains(expected, i))
+			assert.T(t).Msg(expr).This(cost).Is(nrows)
+		}
+		th := &Thread{}
+		for !q.Get(th, Next).Eof() {
+		}
+		q.Rewind()
+		for !q.Get(th, Prev).Eof() {
+		}
+		// execution must not tally the candidates again
+		assert.T(t).This(len(tran.scans)).Is(len(expected))
+		for _, cost := range tran.scans {
+			assert.T(t).This(cost).Is(nrows)
+		}
+	}
+	orderA := OrderReq([]string{"a"}, 1)
+	// a and b constrain preferred indexes, c can filter on its appended key a
+	test("a >= 20 and b >= 40", orderA, 0, 1, 2)
+	test("b >= 20", orderA, 0, 1) // a is ordered, b is selective
+	// Without index constraints, only the requested ordering earns credit.
+	test("d >= 2", orderA, 0)
+	test("d >= 2", OrderReq([]string{"b"}, 1), 1)
+	test("d >= 2", NoneReq(1))
+	test("d >= 2", OrderReq([]string{"a"}, .25), 0)
+	test("d >= 2", OrderReq([]string{"a"}, .002))    // two rows
+	test("d >= 2", OrderReq([]string{"a"}, .003), 0) // three rows
+	test("a in (1,3)", orderA)                       // points estimate <= 2 rows, not worth tracking
+	test("a is 2", orderA)                           // singleton
+}
+
+func TestWhere_trace(t *testing.T) {
+	tran := testTran{stats: stats.Stats{
+		"customer": {Count: 100, Columns: map[string]stats.ColStats{
+			"name": {Cardinality: 4, TailFrac: 1,
+				Quantiles: []string{Pack(SuStr("a")), Pack(SuStr("c")),
+					Pack(SuStr("m")), Pack(SuStr("s"))}},
+		}},
+	}}
+	run := func(query string, mode Mode, req Require, enabled bool) (string, string) {
+		t.Helper()
+		f, err := os.CreateTemp(t.TempDir(), "trace")
+		assert.T(t).This(err).Is(nil)
+		defer f.Close()
+		stdout := os.Stdout
+		os.Stdout = f
+		flags := int(trace.Console)
+		if enabled {
+			flags |= int(trace.WhereOpt)
+		}
+		prev := trace.Set(flags)
+		defer func() {
+			os.Stdout = stdout
+			trace.Set(prev)
+		}()
+		w := ParseQuery(query, tran, nil).(*Where)
+		fixcost, varcost, ap := w.optimize(mode, req)
+		if varcost < impossible {
+			w.setApproach(req, ap, tran)
+		}
+		output, err := os.ReadFile(f.Name())
+		assert.T(t).This(err).Is(nil)
+		return string(output), fmt.Sprint(fixcost, varcost, String(w))
+	}
+	test := func(query string, mode Mode, req Require, expected ...string) {
+		t.Helper()
+		output, plan := run(query, mode, req, true)
+		for _, s := range expected {
+			assert.T(t).Msg(output).That(strings.Contains(output, s))
+		}
+		quiet, quietPlan := run(query, mode, req, false)
+		assert.T(t).This(quiet).Is("")
+		assert.T(t).This(plan).Is(quietPlan)
+	}
+	test("comp where a is 1 and c is 3", ReadMode, NoneReq(1),
+		"WHEREOPT", "colStatsFrac comp c 3 no stats, unknownFrac 0.5",
+		"RangeFrac comp [a b c] 1..1,max = 0.1",
+		"+c: <3..3,max>", "indexRangeFrac", "indexFilterFrac", "overallFrac",
+		"candidate [a b c] scanCost", "chosen [a b c]", "setApproach comp")
+	test("inven where item in (1,2)", ReadMode, NoneReq(1),
+		"prefix points inven [item] npoints 2 nrows 100 frac (.5 * npoints / nrows) 0.01")
+	test("customer where name in ('bob','joe')", ReadMode, NoneReq(1),
+		"colStatsFrac customer name 'bob' = 0.25",
+		"colStatsFrac customer name 'joe' = 0.25",
+		"colStatsFrac customer name total 0.5", "no usable index, wfrac 0.5")
+	test("customer where name >= 'm'", ReadMode, NoneReq(1),
+		"colStatsFrac customer name >='m' = 0.3333")
+	test("inven where item is 1", ReadMode, NoneReq(1),
+		"singleton", "singleton, use first index [item] cost")
+	test("abc where a < 1", ReadMode, OrderReq([]string{"b"}, 1),
+		"does not satisfy requirement", "candidate [b] bloom [a b]", "buildKeyFilter false",
+		"chosen [b] bloom [a b]")
+	test("abc where a < 1", CursorMode, OrderReq([]string{"b"}, 1),
+		"bloom not applicable to", "chosen [b] bloom nil")
+	test("abc where a > 1", ReadMode, UniqueReq([]string{"b"}, 3),
+		"lookup candidate [b] nseeks 3 cost", "not unique or not covered",
+		"chosen lookup [b]")
+	test("customer where name is 'joe'", ReadMode, OrderReq([]string{"city"}, 1),
+		"no index satisfies requirement")
+}
 
 func TestWhere_perField(t *testing.T) {
 	test := func(query string, expectedCols string, expectedUnspanable string, expectedDataExprCount int) {
@@ -231,7 +380,7 @@ func TestWhere_perIndex(t *testing.T) {
 		"(a,b,c) a: <1,max..max> = pr: .8 if: .71", d(.5, .8))
 	test("comp where a > 1 and F(a) and G(a)",
 		"(a,b,c) a: <1,max..max> = pr: .8 if: .59", d(.5, .5, .8))
-	test("comp where a is 1 and Foo()", "(a,b,c) a: <1..1,max> = pr: .1 df", d(.1, .5))
+	test("comp where a is 1 and Foo()", "(a,b,c) a: <1..1,max> = pr: .1 if: 1 df", d(.1, .5))
 
 	// table: key(a) nrows = 100
 	test("table where a >= ''",
@@ -291,6 +440,48 @@ func TestWhere_perIndex(t *testing.T) {
 		"(a,b,c) +b,c: <..'','',max> = ir: .35", d(.5, .5))
 }
 
+func TestWhere_singletonSkipsPrefixFrac(t *testing.T) {
+	schema := NewAdminParser("comp (a,b,c) key(b) index(a) key(c)").Schema()
+	setFields(&schema)
+	tran := &overlapTran{QueryTran: testTran{}, schema: &schema,
+		info: &meta.Info{Table: "comp", Nrows: 1000, Size: 100_000}}
+	w := ParseQuery("comp where a > 1 and c = 3", tran, nil).(*Where)
+	w.optInit()
+	assert.T(t).That(w.singleton)
+	assert.T(t).This(w.idxSels[0].index).Is([]string{"c"})
+	assert.T(t).This(tran.rangeFracCalls).Is(0)
+}
+
+func TestWhere_supersetPrefix(t *testing.T) {
+	test := func(indexes, where string, expected float64) *Where {
+		t.Helper()
+		schema := NewAdminParser("comp (id,a,b,c) key(id) " + indexes).Schema()
+		setFields(&schema)
+		tran := &overlapTran{QueryTran: testTran{}, schema: &schema,
+			info: &meta.Info{Table: "comp", Nrows: 1000, Size: 100_000}}
+		w := ParseQuery("comp where "+where, tran, nil).(*Where)
+		nrows, _ := w.Nrows()
+		assert.T(t).Msg(indexes, where).This(w.wfrac).Is(expected)
+		assert.T(t).This(nrows).Is(int(math.Round(expected * 1000)))
+		return w
+	}
+	// Equal probes: b must not reduce the overall estimate a second time.
+	w := test("index(a) index(a,b)", "a = 1 and b = 2", .3)
+	a := w.getIdxSel([]string{"a", "id"})
+	assert.T(t).This(a.indexRangeFrac).Is(.3)
+	assert.T(t).This(a.indexFilterFrac).Is(1.)
+	assert.T(t).That(a.hasDataFilter) // b still needs filtering when using (a)
+	test("index(a,b) index(a)", "a = 1 and b = 2", .3)
+	test("index(a) index(b,a)", "a = 1 and b = 2", .3)
+	// Predicates outside the superset probe still reduce the estimate.
+	test("index(a) index(a,b)", "a = 1 and b = 2 and c = 3", .3*math.Sqrt(.5))
+	// Equal and unrelated prefix sets are not strict supersets.
+	test("index(a) index(a,c)", "a = 1 and b = 2", .3*math.Sqrt(.5))
+	test("index(a) index(b)", "a = 1 and b = 2", .3*math.Sqrt(.5))
+	// Skip scan columns are estimates, not part of the btree probe.
+	test("index(a) index(c,a,b)", "a = 1 and b = 2", .3*math.Sqrt(.5))
+}
+
 func TestWhere_stats_wfrac(t *testing.T) {
 	pack := func(s string) string { return Pack(SuStr(s)) }
 	stats := stats.Stats{
@@ -347,6 +538,62 @@ func TestWhere_stats_wfrac(t *testing.T) {
 	test("customer where F(name)", .5)
 }
 
+func TestWhere_stats_upperTail(t *testing.T) {
+	quantiles := make([]string, 51)
+	for i := range quantiles {
+		quantiles[i] = Pack(DateFromLiteral("19871201"))
+	}
+	quantiles[49] = Pack(DateFromLiteral("20260629"))
+	quantiles[50] = Pack(DateFromLiteral("20260917"))
+	tran := upperTailTran{testTran{stats: stats.Stats{
+		"ar_payments": {Count: 270021, Columns: map[string]stats.ColStats{
+			"arpay_date": {Quantiles: quantiles},
+		}},
+	}}}
+	test := func(date string) {
+		t.Helper()
+		w := ParseQuery(`ar_payments where bizpartner_num is #20230529.143324
+			and arpay_date >= #`+date+` and arpay_type is "PY"
+			and arpay_void? isnt true`, tran, nil).(*Where)
+		_, _, ap := w.optimize(ReadMode, NoneReq(1))
+		approach := ap.(*whereApproach)
+		// Check the chosen strategy rather than the exact cost: the
+		// highly-selective bizpartner index must win with no bloom whether
+		// the date falls in the last interval (20260721) or beyond the
+		// sampled bounds (20260918). A bad upper-tail estimate would give
+		// the date index a zero/small range frac and let it win instead.
+		assert.T(t).Msg(date).This(approach.index).Is([]string{"bizpartner_num", "arpay_num"})
+		assert.T(t).This(approach.bloomSel).Is(nil)
+	}
+	test("20260721")
+	test("20260918")
+}
+
+type upperTailTran struct {
+	testTran
+}
+
+func (upperTailTran) GetSchema(string) *Schema {
+	schema := NewAdminParser(`ar_payments (arpay_num, bizpartner_num, arpay_date,
+		arpay_type, arpay_void?, glacct_num_bank, arpay_deposit, arpay_reconciled)
+		key(arpay_num)
+		index(glacct_num_bank, arpay_deposit, arpay_reconciled, arpay_date, arpay_num)
+		index(bizpartner_num, arpay_num)`).Schema()
+	setFields(&schema)
+	return &schema
+}
+
+func (upperTailTran) GetInfo(string) *meta.Info {
+	return &meta.Info{Table: "ar_payments", Nrows: 270021, Size: 100_000_000}
+}
+
+func (upperTailTran) RangeFrac(_ string, iIndex int, _, _ string) float64 {
+	if iIndex == 2 {
+		return 4.0 / 270021
+	}
+	return 1
+}
+
 type wtestTran struct {
 	testTran
 }
@@ -366,7 +613,7 @@ func TestWhere_consistent(t *testing.T) {
 	test := func(lhs int, op string, rhs int) {
 		t.Helper()
 		rec := new(RecordBuilder).Add(vals[lhs].(Packable)).Build()
-		c := &ast.RowContext{Hdr: hdr, Row: []DbRec{{Record: rec}}}
+		c := &ast.RowContext{Hdr: hdr, Row: NewRow(rec)}
 		query := "table where a " + op + " " + strs[rhs]
 		w := ParseQuery(query, wtestTran{}, nil).(*Where)
 		w.optInit()
@@ -406,7 +653,7 @@ func TestFracPos(t *testing.T) {
 		t.Helper()
 		var enc ixkey.Encoder
 		for _, d := range digits {
-			enc.Add(Pack(SuInt(d)))
+			enc.Add(Pack(SuInt16(d)))
 		}
 		key := enc.String()
 		f := tt.fracPos(key, true)
@@ -427,7 +674,7 @@ func TestWhere_Select(t *testing.T) {
 	db.act("insert { a: 9, b: 0, c: 3 } into lin")
 
 	query := "lin where b = 5"
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery(query, tran, nil)
 	cols := []string{"a", "b"}
 	q = setupIndex(q, CursorMode, tran, cols)
@@ -482,7 +729,7 @@ func TestWhere_skipScan(t *testing.T) {
 	}
 	test := func(query, idxSel, result string) {
 		t.Helper()
-		tran := db.NewReadTran()
+		tran := db.NewReadTran(AllPerms)
 		q := ParseQuery(query, tran, nil)
 		q, _, _ = Setup(q, CursorMode, tran)
 		w := q.(*Where)
@@ -545,7 +792,7 @@ func TestWhere_Select_recalcIdxSel(t *testing.T) {
 		}
 	}
 
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery("table where b > 2", tran, nil)
 	q = setupIndex(q, CursorMode, tran, []string{"a", "b", "c"})
 	w := q.(*Where)
@@ -575,14 +822,14 @@ func TestWhere_Select_conflict(t *testing.T) {
 
 	// full recalc path: first select, a=0 conflicts with where a>1
 	w := setup("a > 1")
-	w.Select(Sels{{"a", Pack(SuInt(0))}})
+	w.Select(Sels{{"a", Pack(SuInt16(0))}})
 	assert.T(t).Msg("recalc conflict").That(w.selConflict)
 
 	// fast-path: first select a=2 (non-conflict), then a=0 conflicts
 	w = setup("a > 1")
-	w.Select(Sels{{"a", Pack(SuInt(2))}})
+	w.Select(Sels{{"a", Pack(SuInt16(2))}})
 	assert.T(t).Msg("non-conflict").That(!w.selConflict)
-	w.Select(Sels{{"a", Pack(SuInt(0))}}) // conflict
+	w.Select(Sels{{"a", Pack(SuInt16(0))}}) // conflict
 	assert.T(t).Msg("conflict").This(w.selConflict)
 }
 
@@ -594,7 +841,7 @@ func TestWhere_bug(t *testing.T) {
 	db.act("insert { a: 4, b: 5, c: 6, d: 7 } into table")
 	db.act("insert { a: 7, b: 5, c: 8, d: 9 } into table")
 	db.act("insert { a: 9, b: 0, c: 3, d: 4 } into table")
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery("table where a=1 and b=2 and c=3", tran, nil)
 	q, _, _ = Setup(q, ReadMode, tran)
 	assert.This(Strategy2(q)).Like(`
@@ -608,7 +855,7 @@ func TestWhere_keyfixed(t *testing.T) {
 	db.adm("create table (a,b,c,d) key(a)")
 	db.act("insert { a: 1, b: 2, c: 3, d: 4 } into table")
 	db.act("insert { a: 4, b: 5, c: 6, d: 7 } into table")
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery("table where a=4", tran, nil)
 	index := []string{"b"}
 	q, _, _ = SetupReq(q, ReadMode, tran, OrderReq(index, 1))
@@ -623,7 +870,7 @@ func TestWhere_keyfixed(t *testing.T) {
 	row = q.Get(th, Next)
 	assert.This(row2str(hdr, row)).Is("a=4 b=5 c=6 d=7")
 	row = q.Get(th, Next)
-	assert.This(row).Is(nil)
+	assert.That(row.Eof())
 }
 
 func TestSplit(t *testing.T) {
@@ -685,14 +932,14 @@ func TestWhere_SelOrgNotFull(t *testing.T) {
 	db.act("insert { a: 1, b: 2, c: 3, d: 4 } into table")
 	db.act("insert { a: 4, b: 5, c: 6, d: 7 } into table")
 	db.act("insert { a: 7, b: 5, c: 8, d: 9 } into table")
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery("table where b=5", tran, nil)
 	// b is fixed, so index (a,c) can provide order (a,b)
 	// (a,c) and (a,b) have the same cost so Where picks the first (a,c)
 	// but (a,c) doesn't support lookups on (a,b) even with fixed
 	key := []string{"a", "b"}
 	q, _, _ = SetupReq(q, ReadMode, tran, UniqueReq(key, 1))
-	q.Lookup(nil, Sels{{"a", Pack(SuInt(4))}, {"b", Pack(SuInt(5))}})
+	q.Lookup(nil, Sels{{"a", Pack(SuInt16(4))}, {"b", Pack(SuInt16(5))}})
 }
 
 func TestWhere_Cost(t *testing.T) {
@@ -702,11 +949,14 @@ func TestWhere_Cost(t *testing.T) {
 		irFrac float64
 		// ifFrac is the selectivity of the index filter (or 1 for none)
 		ifFrac float64
+		kf     bool
 		// df is whether there is additional filtering of the data
 		df bool
 		// inFrac is the amount the caller expects to read
 		inFrac float64
 	}
+	// 1000 rows of 200 byte records read via a non-physical-order index
+	const realCost = 360_000
 	test := func(eg *Eg, expected Cost) {
 		t.Helper()
 		// defaults
@@ -720,33 +970,42 @@ func TestWhere_Cost(t *testing.T) {
 			eg.inFrac = 1
 		}
 		cost :=
-			WhereCost(100_000, eg.inFrac, eg.irFrac, eg.ifFrac, eg.df)
+			WhereCost(1000, realCost, eg.inFrac, eg.irFrac, eg.ifFrac, eg.kf || eg.ifFrac < 1, eg.df)
 		assert(cost).Is(expected)
 	}
-	// baseline: all defaults => 100 * srcRows
-	test(&Eg{}, 100_000)
+	// baseline: all defaults => the scan cost
+	test(&Eg{}, 360_000)
 	// irFrac only
-	test(&Eg{irFrac: 1.0 / 1000}, 100)
+	test(&Eg{irFrac: 1.0 / 1000}, 360)
 	// dataFilter triggers pessimistic guard on inFrac
-	test(&Eg{df: true, inFrac: .01}, 25_750)
+	test(&Eg{df: true, inFrac: .01}, 92_700)
 	// ifFrac < 1 triggers pessimistic guard
-	test(&Eg{ifFrac: 0.5}, 60_000)
+	test(&Eg{ifFrac: 0.5}, 255_000)
 	// ifFrac < 1 + inFrac with pessimistic guard
-	test(&Eg{ifFrac: 0.1, inFrac: 0.5}, 17_500)
+	test(&Eg{ifFrac: 0.1, inFrac: 0.5}, 81_875)
 	// both irFrac and ifFrac
-	test(&Eg{irFrac: 0.1, ifFrac: 0.5}, 6_000)
+	test(&Eg{irFrac: 0.1, ifFrac: 0.5}, 25_500)
 	// dataFilter + ifFrac
-	test(&Eg{df: true, ifFrac: 0.5}, 60_000)
+	test(&Eg{df: true, ifFrac: 0.5}, 255_000)
 	// all parameters non-default
-	test(&Eg{irFrac: 0.5, ifFrac: 0.5, df: true, inFrac: 0.5}, 18_750)
+	test(&Eg{irFrac: 0.5, ifFrac: 0.5, df: true, inFrac: 0.5}, 79_688)
 	// inFrac without pessimistic guard (no dataFilter, ifFrac=1)
-	test(&Eg{inFrac: 0.5}, 50_000)
+	test(&Eg{inFrac: 0.5}, 180_000)
 	// irFrac + inFrac: no guard (pure index range, ifFrac=1, no dataFilter)
-	test(&Eg{irFrac: 0.1, inFrac: 0.5}, 5_000)
+	test(&Eg{irFrac: 0.1, inFrac: 0.5}, 18_000)
 	// dataFilter=true with inFrac=1: guard is no-op, same cost as baseline
-	test(&Eg{df: true}, 100_000)
+	test(&Eg{df: true}, 360_000)
 	// irFrac + dataFilter + small inFrac: guard applied to narrowed range
-	test(&Eg{irFrac: 0.5, df: true, inFrac: 0.01}, 12_875)
+	test(&Eg{irFrac: 0.5, df: true, inFrac: 0.01}, 46_350)
+	// A key filter still materializes keys when its selectivity is one.
+	test(&Eg{kf: true}, 410_000)
+	assert(WhereCost(1000, 100_000, 0, 1, 1, true, true)).Is(0)
+	assert(WhereCost(1000, 100_000, 1, 1, 0, true, false)).Is(100_000)
+	assert(WhereCost(1000, 1_000_000, 1, 1, 0, true, false)).Is(100_000)
+	// Low scan estimates must not subtract from the fixed index cost.
+	assert(WhereCost(1000, 0, 1, 1, 1, false, false)).Is(50_000)
+	assert(WhereCost(1000, 10_000, 1, 1, .5, true, false)).Is(100_000)
+	assert(WhereCost(1000, 50_000, 1, 1, .5, true, false)).Is(100_000)
 }
 
 func TestWhere_Damp(t *testing.T) {
@@ -755,6 +1014,349 @@ func TestWhere_Damp(t *testing.T) {
 		f := damp(i, frac)
 		assert.T(t).This(f).Is(math.Pow(frac, 1.0/float64(int(1)<<i)))
 	}
+}
+
+func TestWhere_Cost2(t *testing.T) {
+	test := func(inFrac, ir1, if1, ir2, mainIf, combined float64,
+		kf1, kf2, df bool, fix, variable Cost) {
+		t.Helper()
+		f, v := WhereCost2(1000, 200_000, inFrac, ir1, if1, ir2, mainIf, combined, kf1, kf2, df)
+		assert.T(t).This(f).Is(fix)
+		assert.T(t).This(v).Is(variable)
+	}
+	test(1, 1, 1, 1, 1, 1, false, false, false, 56_500, 204_500)
+	test(.5, 1, 1, 1, 1, 1, false, false, false, 56_500, 102_250)
+	test(.5, 1, 1, 1, 1, 1, false, false, true, 56_500, 127_813)
+	// Bloom-only probes do not allocate keys, even when selective.
+	test(1, .1, 1, 1, 1, .1, false, false, false, 6_550, 69_500)
+	test(.5, .1, 1, 1, 1, .1, false, false, false, 6_550, 43_438)
+	// Key materialization on the build is charged independently of selectivity.
+	test(1, .1, 1, 1, 1, .1, true, false, false, 11_550, 69_500)
+	test(1, .1, .5, 1, 1, .05, true, false, false, 11_275, 62_000)
+	// Only Bloom survivors pay the additional main key cost.
+	test(1, .1, 1, 1, .5, .05, false, true, false, 6_550, 67_000)
+	// Shared predicates cannot cause more key materializations than probes.
+	test(1, .1, 1, 1, .1, .1, false, true, false, 6_550, 119_500)
+	test(1, .1, 1, 0, 1, 0, false, true, false, 6_550, 0)
+	test(0, .1, 1, 1, 1, .1, false, true, true, 0, 0)
+	// Build cost is independent of record size and scan order.
+	f, _ := WhereCost2(1000, 2_000_000, 1, .1, 1, 1, 1, .1, false, false, false)
+	assert.T(t).This(f).Is(6_550)
+}
+
+func TestWhere_combinedIndexFrac(t *testing.T) {
+	w := ParseQuery("comp where a > 1 and c > 1", testTran{}, nil).(*Where)
+	w.optInit()
+	test := func(main, bloom *idxSel, expected float64) {
+		t.Helper()
+		assert.T(t).This(w.combinedIndexFrac(main, bloom)).Is(expected)
+		assert.T(t).This(w.combinedIndexFrac(bloom, main)).Is(expected)
+	}
+	index := func(cols []string, prefixLen int, prefixFrac, filterFrac float64) *idxSel {
+		return &idxSel{index: cols, prefixLen: prefixLen, prefixFrac: prefixFrac,
+			indexRangeFrac: prefixFrac, indexFilterFrac: filterFrac}
+	}
+	a := index([]string{"a"}, 1, .1, 1)
+	c := index([]string{"c"}, 1, .2, 1)
+	ab := index([]string{"a", "b"}, 1, .1, 1)
+	ac := index([]string{"a", "c"}, 1, .1, math.Sqrt(.5))
+	test(a, c, .1*math.Sqrt(.2)) // disjoint predicates
+	test(ab, index([]string{"c", "b"}, 1, .2, 1),
+		.1*math.Sqrt(.2)) // a shared column without a predicate
+	test(a, ab, .1)                // identical predicates on different indexes
+	test(ab, ac, .1*math.Sqrt(.5)) // partially overlapping predicates
+	test(ac, index([]string{"c", "a"}, 1, .2, math.Sqrt(.5)),
+		.1*math.Sqrt(.5)) // shared predicates in different stages
+	assert.T(t).This(w.combinedIndexFrac(nil, a)).Is(.1)
+	assert.T(t).This(ac.indexFilterFrac).Is(math.Sqrt(.5))
+	assert.T(t).This(a.index).Is([]string{"a"})
+
+	w = ParseQuery("comp where a > 1 and F(c)", testTran{}, nil).(*Where)
+	w.optInit()
+	test(ac, index([]string{"a", "b", "c"}, 1, .1, math.Sqrt(.5)),
+		.1*math.Sqrt(.5)) // overlapping unspanable predicates
+
+	w = ParseQuery("comp where a > 1 and b > 1 and c > 1", testTran{}, nil).(*Where)
+	w.optInit()
+	ab = index([]string{"a", "b"}, 1, .1, math.Sqrt(.5))
+	test(ab, ac, .1*math.Sqrt(.5)*damp(2, .5))
+	assert.T(t).This(testing.AllocsPerRun(10, func() {
+		w.combinedIndexFrac(ab, ac)
+		w.combinedIndexFrac(ac, ab)
+	})).Is(0.)
+}
+
+func TestWhere_twoIndexesOverlap(t *testing.T) {
+	schema := NewAdminParser(`comp (a,b,c) key(a,b) key(a,c)`).Schema()
+	setFields(&schema)
+	tran := &overlapTran{tableSetTran: tableSetTran{QueryTran: testTran{}, schema: &schema,
+		info: &meta.Info{Table: "comp", Nrows: 10_000, Size: 100_000_000}}}
+	test := func(where string, index []string, bloom bool) {
+		t.Helper()
+		w := ParseQuery("comp where "+where, tran, nil).(*Where)
+		w.optInit()
+		statsCalls := tran.statsCalls
+		fixed, variable, ap := w.optimize(ReadMode, OrderReq(index, 1))
+		assert.T(t).This(tran.statsCalls).Is(statsCalls)
+		approach := ap.(*whereApproach)
+		assert.T(t).This(approach.index).Is(index)
+		assert.T(t).This(approach.bloomSel != nil).Is(bloom)
+		scanCost := w.tbl.costFor(index, NoneReq(1))
+		isel := w.getIdxSel(index)
+		nrows, _ := w.tbl.Nrows()
+		indexFilter, _ := w.splitExpr(isel)
+		assert.T(t).This(isel.hasIndexFilter).Is(indexFilter != nil)
+		if bloom {
+			bs := approach.bloomSel
+			f, v := WhereCost2(nrows, float64(scanCost), 1, bs.indexRangeFrac,
+				bs.indexFilterFrac, isel.indexRangeFrac, isel.indexFilterFrac,
+				w.combinedIndexFrac(isel, bs), bs.hasIndexFilter, isel.hasIndexFilter, isel.hasDataFilter)
+			assert.T(t).This(fixed).Is(f)
+			assert.T(t).This(variable).Is(v)
+		} else {
+			assert.T(t).This(fixed).Is(0)
+			assert.T(t).This(variable).Is(WhereCost(nrows, float64(scanCost), 1,
+				isel.indexRangeFrac, isel.indexFilterFrac, isel.hasIndexFilter, isel.hasDataFilter))
+		}
+	}
+	test("a > 1", []string{"a", "b"}, false)
+	test("a > 1", []string{"a", "c"}, false)
+	test("a > 1 and F(a)", []string{"a", "b"}, false)
+	test("a > 1 and b > 1 and c > 1", []string{"a", "b"}, true)
+}
+
+func BenchmarkWhere_optimizeOverlap(b *testing.B) {
+	schema := NewAdminParser(`comp (a,b,c,d,e,f,g,h,i)
+		key(a,b) key(a,c) key(a,d) key(a,e)
+		key(a,f) key(a,g) key(a,h) key(a,i)`).Schema()
+	setFields(&schema)
+	tran := &overlapTran{tableSetTran: tableSetTran{QueryTran: testTran{}, schema: &schema,
+		info: &meta.Info{Table: "comp", Nrows: 10_000, Size: 100_000_000}}}
+	w := ParseQuery("comp where a > 1 and b > 1", tran, nil).(*Where)
+	w.optInit()
+	b.ReportAllocs()
+	for b.Loop() {
+		w.optimize(ReadMode, NoneReq(1))
+	}
+}
+
+func TestWhere_indexCoverage(t *testing.T) {
+	schema := NewAdminParser(`comp (a,b,c,d) key(a,b,c) key(d)`).Schema()
+	setFields(&schema)
+	tran := &overlapTran{tableSetTran: tableSetTran{QueryTran: testTran{}, schema: &schema,
+		info: &meta.Info{Table: "comp", Nrows: 10_000, Size: 100_000_000}}}
+	test := func(where string, expectedFilter bool, expectedCount int) {
+		t.Helper()
+		w := ParseQuery("comp where "+where, tran, nil).(*Where)
+		w.optInit()
+		assert.T(t).That(len(w.idxSels) > 0)
+		for _, isel := range w.idxSels {
+			// must agree with splitExpr
+			indexFilter, _ := w.splitExpr(isel)
+			assert.T(t).Msg(where, isel.index).
+				This(isel.hasIndexFilter).Is(indexFilter != nil)
+			if isel.index[0] == "a" {
+				assert.T(t).Msg(where, isel.index).
+					This(isel.hasIndexFilter).Is(expectedFilter)
+				assert.T(t).Msg(where, isel.index).
+					This(isel.coveredCount()).Is(expectedCount)
+			}
+		}
+	}
+	test("a is 1", false, 1)
+	test("a is 1 and b > 5", false, 2)         // b is in the index range
+	test("a is 1 and c > 5", false, 2)         // skip scan makes c part of the range
+	test("a > 1 and b > 5 and c > 5", true, 3) // c is beyond the range
+	test("a is 1 and F(c)", true, 2)           // unspanable, single column in index
+	test("a is 1 and d > 5", false, 1)         // d is not in the index
+	test("a is 1 and b is c", true, 2)         // multiple columns, all in the index
+	test("a is 1 and b is d", false, 1)        // multiple columns, one not in the index
+	test("a is 1 and F(a)", true, 2)           // unspanable on a range column
+	test("a is 1 and F(d) and c > 5", false, 2)
+}
+
+func TestWhere_indexNearTie(t *testing.T) {
+	schema := NewAdminParser(`comp (a,b,c,d,e) key(a,b,c,d,e) key(a,c,b,d)`).Schema()
+	setFields(&schema)
+	tran := &overlapTran{tableSetTran: tableSetTran{QueryTran: testTran{}, schema: &schema,
+		info: &meta.Info{Table: "comp", Nrows: 10_000, Size: 100_000_000}}}
+	test := func(where string, preferredCost, winner int) {
+		t.Helper()
+		w := ParseQuery("comp where "+where, tran, nil).(*Where)
+		w.optInit()
+		nrows, _ := w.tbl.Nrows()
+		costs := []Cost{preferredCost, 10000}
+		for i, isel := range w.idxSels {
+			scan := w.tbl.costFor(isel.index, NoneReq(1))
+			full := WhereCost(nrows, float64(scan), 1, 1, isel.indexFilterFrac,
+				isel.hasIndexFilter, isel.hasDataFilter)
+			isel.indexRangeFrac = float64(costs[i]) / float64(full)
+		}
+		f, v, ap := w.optWhereIdx(CursorMode, NoneReq(1))
+		a := assert.T(t).Msg(where)
+		a.This(ap.(*whereApproach).idxSel).Is(w.idxSels[winner])
+		a.This(f).Is(0)
+		a.This(v).Is(costs[winner])
+		a.This(ap.(*whereApproach).cost).Is(f + v)
+	}
+	test("a is 1 and F(e)", 10500, 0)                       // more covered predicates
+	test("a is 1 and b is 5 and c > 5", 10500, 0)           // no skip scan
+	test("a is 1 and b is 5 and c > 5 and d > 5", 10500, 0) // longer prefix
+	test("a is 1 and b is 5 and c > 5", 11100, 1)           // outside the band
+	test("a is 1", 10500, 1)                                // same preference, lower cost
+}
+
+func TestWhere_bloomNearTie(t *testing.T) {
+	schema := NewAdminParser(`comp (a,b,c) key(a,b) key(a,c)`).Schema()
+	setFields(&schema)
+	tran := &overlapTran{tableSetTran: tableSetTran{QueryTran: testTran{}, schema: &schema,
+		info: &meta.Info{Table: "comp", Nrows: 10_000, Size: 100_000_000}}}
+	// Bloom plans must be strictly cheaper than the plain plan to win,
+	// whether or not they cover additional predicates.
+	// bloomFrac is the Bloom's indexRangeFrac, mainFrac is the main index's.
+	test := func(where string, mainFrac, bloomFrac float64, wantBloom, atMostNearTie bool) {
+		t.Helper()
+		w := ParseQuery("comp where "+where, tran, nil).(*Where)
+		w.optInit()
+		main, bloom := w.idxSels[0], w.idxSels[1]
+		main.indexRangeFrac, bloom.indexRangeFrac = mainFrac, bloomFrac
+		nrows, _ := w.tbl.Nrows()
+		scan := float64(w.tbl.costFor(main.index, NoneReq(1)))
+		plain := WhereCost(nrows, scan, 1, main.indexRangeFrac, main.indexFilterFrac,
+			main.hasIndexFilter, main.hasDataFilter)
+		bf, bv := WhereCost2(nrows, scan, 1, bloom.indexRangeFrac, bloom.indexFilterFrac,
+			main.indexRangeFrac, main.indexFilterFrac, w.combinedIndexFrac(main, bloom),
+			bloom.hasIndexFilter, main.hasIndexFilter, main.hasDataFilter)
+		a := assert.T(t).Msg(where)
+		a.This(bf+bv < plain).Is(wantBloom)
+		a.This(bf+bv <= plain+plain*bestNearTie/100).Is(atMostNearTie)
+		f, v, ap := w.optWhereIdx(ReadMode, OrderReq(main.index, 1))
+		approach := ap.(*whereApproach)
+		a.This(approach.idxSel).Is(main)
+		a.This(approach.bloomSel != nil).Is(wantBloom)
+		a.This(approach.cost).Is(f + v)
+		if wantBloom {
+			a.This(f).Is(bf)
+			a.This(v).Is(bv)
+		} else {
+			a.This(f).Is(0)
+			a.This(v).Is(plain)
+		}
+	}
+	test("a > 1", .3, .299, false, true)           // Bloom only repeats the main predicate.
+	test("a > 1 and c > 5", .3, .299, false, true) // near-tie, Bloom covers more but loses
+	test("a > 1 and c > 5", .3, .01, true, true)   // Bloom is much cheaper, wins on cost
+}
+
+type overlapTran struct {
+	tableSetTran
+	statsCalls     int
+	rangeFracCalls int
+}
+
+func (tr *overlapTran) Stats() stats.Stats {
+	tr.statsCalls++
+	return tr.tableSetTran.Stats()
+}
+
+func (tr *overlapTran) RangeFrac(string, int, string, string) float64 {
+	tr.rangeFracCalls++
+	return .3
+}
+
+func TestWhere_twoIndexes(t *testing.T) {
+	db := heapDb()
+	defer db.Close()
+	db.adm("create table (id,a,b,c) key(id) index(a) index(b)")
+	for i := range 100 {
+		db.act(fmt.Sprintf("insert {id: %d, a: %d, b: %d, c: %d} into table",
+			i, i%10, 99-i, i%2))
+	}
+	tran := db.NewReadTran(AllPerms)
+	defer tran.Complete()
+	th := &Thread{}
+	test := func(where string, req Require, bloom bool, expected []int) *Where {
+		t.Helper()
+		w := ParseQuery("table where "+where, tran, nil).(*Where)
+		_, _, ap := w.optimize(ReadMode, req)
+		w.setApproach(req, ap, tran)
+		assert.T(t).This(w.bloomSel != nil).Is(bloom)
+		assert.T(t).That(w.singleton || req.SatisfiedByWithFixed(w.srcIndex, w.fixed))
+		get := func(dir Dir) []int {
+			w.Rewind()
+			var ids []int
+			for row := w.Get(th, dir); !row.Eof(); row = w.Get(th, dir) {
+				ids = append(ids, ToInt(row.GetVal(w.Header(), "id", th, nil)))
+			}
+			return ids
+		}
+		assert.T(t).This(get(Next)).Is(expected)
+		reverse := slices.Clone(expected)
+		slices.Reverse(reverse)
+		assert.T(t).This(get(Prev)).Is(reverse)
+		w.Rewind()
+		return w
+	}
+	expected := []int{91, 81, 71, 61, 51, 41, 31, 21, 11, 1}
+	w := test("a = 1", OrderReq([]string{"b"}, 1), true, expected)
+	assert.T(t).That(int(w.tbl.ngets) >= 2*len(expected) && w.tbl.ngets < 200)
+	assert.T(t).That(w.dataFilter != nil)
+	points := ParseQuery("table where id in (1,11,12)", tran, nil).(*Where)
+	SetupReq(points, ReadMode, tran, OrderReq([]string{"id"}, 1))
+	points.bloom = w.bloom
+	assert.T(t).This(queryAll2(points)).Is("a=1 b=98 c=1 id=1 | a=1 b=88 c=1 id=11")
+	// Admit every offset to ensure the final filter rejects false positives.
+	for _, row := range ParseQuery("table", tran, nil).Simple(th) {
+		w.bloom.Add(db19.RecToOff(tran.GetStore(), row.Get(0)))
+	}
+	var ids []int
+	for row := w.Get(th, Next); !row.Eof(); row = w.Get(th, Next) {
+		ids = append(ids, ToInt(row.GetVal(w.Header(), "id", th, nil)))
+	}
+	assert.T(t).This(ids).Is(expected)
+	bloom := w.bloom
+	w.Rewind()
+	w.SetTran(tran)
+	assert.T(t).This(w.bloom).Is(bloom)
+	assert.T(t).That(!w.Get(th, Next).Eof())
+	w.Select(Sels{{"b", Pack(IntVal(18))}})
+	assert.T(t).This(row2str(w.Header(), w.Get(th, Next))).Is("a=1 b=18 c=1 id=81")
+	assert.T(t).That(w.Get(th, Next).Eof())
+	w.Select(Sels{{"b", Pack(IntVal(17))}})
+	assert.T(t).That(w.Get(th, Next).Eof())
+	w.Select(nil)
+	assert.T(t).This(queryAll2(w)).Is(queryAll2(test("a = 1", GroupReq([]string{"b"}, 1, 5), false, expected)))
+
+	test("a = 1 and b >= 50 and c = 1", OrderReq([]string{"b"}, 1), true,
+		[]int{41, 31, 21, 11, 1})
+	test("a in (1,3)", OrderReq([]string{"b"}, 1), true,
+		[]int{93, 91, 83, 81, 73, 71, 63, 61, 53, 51, 43, 41, 33, 31, 23, 21, 13, 11, 3, 1})
+	test("a = 1 and c = 0", OrderReq([]string{"b"}, 1), true, nil)
+	test("id in (1,11,12) and id % 10 = 1", OrderReq([]string{"b"}, 1), true,
+		[]int{11, 1})
+	test("a = 1", NoneReq(1), false, []int{1, 11, 21, 31, 41, 51, 61, 71, 81, 91})
+	test("id = 1", OrderReq([]string{"b"}, 1), false, []int{1})
+	for _, mode := range []Mode{ReadMode, UpdateMode, CursorMode} {
+		w := ParseQuery("table where a < 9", tran, nil).(*Where)
+		_, _, ap := w.optimize(mode, OrderReq([]string{"b"}, .01))
+		assert.T(t).This(ap.(*whereApproach).bloomSel).Is(nil)
+		_, _, ap = w.optimize(mode, UniqueReq([]string{"id"}, 1))
+		assert.T(t).This(ap.(*whereApproach).bloomSel).Is(nil)
+		w = ParseQuery("table where a = 1", tran, nil).(*Where)
+		_, _, ap = w.optimize(mode, OrderReq([]string{"b"}, 1))
+		assert.T(t).This(ap.(*whereApproach).bloomSel != nil).Is(mode != CursorMode)
+		_, _, ap = w.optimize(mode, GroupReq([]string{"b"}, 1, 5))
+		assert.T(t).This(ap.(*whereApproach).bloomSel).Is(nil)
+	}
+
+	db.act("insert {id: 101, a: 1, b: 0, c: 1} into table")
+	tran2 := db.NewReadTran(AllPerms)
+	defer tran2.Complete()
+	w.SetTran(tran2)
+	assert.T(t).This(w.bloom).Is(nil)
+	w.Rewind()
+	assert.T(t).This(queryAll2(w)).Is("a=1 b=0 c=1 id=101 | " +
+		queryAll2(test("a = 1", OrderReq([]string{"b"}, 1), true, expected)))
 }
 
 func TestWhere_CalcFracs(t *testing.T) {
@@ -959,7 +1561,7 @@ func TestWhere_nonexistent(t *testing.T) {
 
 	test := func(parent string) {
 		t.Helper()
-		tran := db.NewReadTran()
+		tran := db.NewReadTran(AllPerms)
 		q := ParseQuery("table where group >= -1 and parent = "+parent, tran, nil)
 		// Regression: a nonexistent prefix point must not collapse wfrac
 		// to zero and cause the optimizer to pick a worse index.
@@ -978,7 +1580,7 @@ func TestWhere_singleton_lookup(t *testing.T) {
 	db.adm("create table (a,b,c,d) key(a,b)")
 	db.act("insert { a: 1, b: 2, c: 3, d: 4 } into table")
 	db.act("insert { a: 4, b: 5, c: 6, d: 7 } into table")
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	// where clause matches full key => singleton
 	q := ParseQuery("table where a=1 and b=2", tran, nil)
 	key := []string{"a", "b"}
@@ -987,7 +1589,7 @@ func TestWhere_singleton_lookup(t *testing.T) {
 	assert.T(t).That(w.singleton)
 	assert.T(t).This(w.idxSelBase.String()).Is("(a,b) a,b: <1,2> = singleton")
 	th := &Thread{}
-	sels := Sels{{"a", Pack(SuInt(1))}, {"b", Pack(SuInt(2))}}
+	sels := Sels{{"a", Pack(SuInt16(1))}, {"b", Pack(SuInt16(2))}}
 	row := q.Lookup(th, sels)
 	hdr := q.Header()
 	assert.This(row2str(hdr, row)).Is("a=1 b=2 c=3 d=4")
@@ -998,17 +1600,17 @@ func TestWhere_indexFilter_point(t *testing.T) {
 	defer db.Close()
 	db.adm("create table (a,b,c) key(a,b)")
 	db.act("insert { a: 1, b: 2, c: 3 } into table")
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery("table where a is 1 and b is 2 and a + b > 100", tran, nil)
 	q, _, _ = Setup(q, ReadMode, tran)
 	th := &Thread{}
 	// singleton: row is only reachable by a full-key point lookup, but the
 	// indexFilter (a + b > 100) must still reject it
-	assert.T(t).That(q.Get(th, Next) == nil)
+	assert.T(t).That(q.Get(th, Next).Eof())
 	q.Rewind()
 	assert.T(t).That(len(q.Simple(th)) == 0)
-	q.Select(Sels{{"a", Pack(SuInt(1))}, {"b", Pack(SuInt(2))}})
-	assert.T(t).That(q.Get(th, Next) == nil)
+	q.Select(Sels{{"a", Pack(SuInt16(1))}, {"b", Pack(SuInt16(2))}})
+	assert.T(t).That(q.Get(th, Next).Eof())
 }
 
 func TestWhere_Simple_filter(t *testing.T) {
@@ -1017,7 +1619,7 @@ func TestWhere_Simple_filter(t *testing.T) {
 	db.adm("create table (a,b,c) key(a)")
 	db.act("insert { a: 1, b: 2, c: 3 } into table")
 	db.act("insert { a: 2, b: 3, c: 4 } into table")
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery("table where a is 5", tran, nil)
 	q, _, _ = Setup(q, ReadMode, tran)
 	th := &Thread{}
@@ -1073,9 +1675,74 @@ func TestWhere_indexRanges(t *testing.T) {
 	}
 }
 
+func TestWhere_rangeBloom(t *testing.T) {
+	db := syncHeapDb()
+	defer db.Close()
+	db.adm("create t (k, a, b) key(k) index(a) index(b)")
+	const rangeN = 20000
+	values := make([][2]int, rangeN)
+	r := rand.New(rand.NewPCG(1, 2))
+	// Merge synchronously so index cost estimates don't vary with the timing
+	// of the background merger (which would make the plan choice flaky).
+	const batch = 5000 // writeMax is 10000 per transaction
+	for start := 0; start < rangeN; start += batch {
+		ut := db.NewUpdateTran(AllPerms)
+		for k := start; k < start+batch && k < rangeN; k++ {
+			values[k] = [2]int{r.IntN(rangeN), r.IntN(rangeN)}
+			var rb RecordBuilder
+			rb.Add(IntVal(k))
+			rb.Add(IntVal(values[k][0]))
+			rb.Add(IntVal(values[k][1]))
+			ut.Output(nil, "t", rb.Build())
+		}
+		db.CommitMerge(ut)
+	}
+	tran := db.NewReadTran(AllPerms)
+	defer tran.Complete()
+	// Selective ranges save enough record reads to offset bloom construction.
+	test := func(thresh int, bloom bool) {
+		t.Helper()
+		q := fmt.Sprintf("t where a > %d and b > %d", thresh, thresh)
+		q2, _, _ := Setup(ParseQuery(q, tran, nil), ReadMode, tran)
+		w := q2.(*Where)
+		assert.T(t).Msg(q).This(w.bloomSel != nil).Is(bloom)
+		expected := make(map[int]bool)
+		for k, v := range values {
+			if v[0] > thresh && v[1] > thresh {
+				expected[k] = true
+			}
+		}
+		th := &Thread{}
+		for row := w.Get(th, Next); !row.Eof(); row = w.Get(th, Next) {
+			k := ToInt(row.GetVal(w.Header(), "k", th, nil))
+			assert.T(t).That(expected[k])
+			delete(expected, k)
+		}
+		assert.T(t).This(len(expected)).Is(0)
+	}
+	test(0, false)
+	test(5000, false)
+	test(10000, false)
+	test(15000, true)
+	test(19000, true)
+	// The more selective Bloom index must win in either index position.
+	testBloom := func(a, b int, bloomIndex string) {
+		t.Helper()
+		q := fmt.Sprintf("t where a > %d and b > %d", a, b)
+		q2, _, _ := Setup(ParseQuery(q, tran, nil), ReadMode, tran)
+		w := q2.(*Where)
+		if w.bloomSel == nil {
+			t.Fatalf("%s: expected Bloom index", q)
+		}
+		assert.T(t).Msg(q).This(w.bloomSel.index[0]).Is(bloomIndex)
+	}
+	testBloom(18800, 19000, "b")
+	testBloom(19000, 18800, "a")
+}
+
 func (hdb *heapdb) queryCompare(t *testing.T, query string) {
 	db := hdb.Database
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery(query, tran, nil)
 	q, _, _ = Setup(q, ReadMode, tran)
 
@@ -1091,7 +1758,7 @@ func (hdb *heapdb) queryCompare(t *testing.T, query string) {
 	q.Rewind()
 	hg := NewQueryHasher(hdr).CheckDups()
 	var get []Row
-	for row := q.Get(th, Next); row != nil; row = q.Get(th, Next) {
+	for row := q.Get(th, Next); !row.Eof(); row = q.Get(th, Next) {
 		hg.Row(row)
 		get = append(get, row)
 	}

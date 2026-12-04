@@ -5,6 +5,7 @@ package db19
 
 import (
 	"fmt"
+	"iter"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -27,16 +28,55 @@ import (
 )
 
 type tran struct {
-	db   *Database
-	meta *meta.Meta
+	db    *Database
+	meta  *meta.Meta
+	perms *core.Perms
+	// scache is the transaction's captured schema-table materializations.
+	// It is resolved lazily on first schema-table access.
+	scache        *schemaCacheEntry
+	noSchemaCache bool // Asof snapshots must not enter the shared cache
+}
+
+// CheckPerm panics if the transaction's permissions do not allow action on table.
+// Nil permissions deny all access; use core.AllPerms for unrestricted access.
+func (t *tran) CheckPerm(table string, action core.TablePerm) {
+	if action == core.PermWrite && IsSystemTable(table) {
+		panic("can't modify system table: " + table)
+	}
+	if !t.perms.TableActAllowed(table, action) {
+		panic("not authorized: " + table)
+	}
+}
+
+// SetPerms overrides the transaction's permissions
+// and returns the previous permissions.
+func (t *tran) SetPerms(perms *core.Perms) *core.Perms {
+	prev := t.perms
+	t.perms = perms
+	return prev
 }
 
 // GetInfo returns read-only Info for the table or nil if not found
 func (t *tran) GetInfo(table string) *meta.Info {
+	if st := getSchemaTable(table); st != nil {
+		nrows := st.nrows(t)
+		return &meta.Info{Table: table, Nrows: nrows, Size: nrows * 32}
+	}
 	return t.meta.GetRoInfo(table)
 }
 
+func (t *tran) TableInfo(table string) (nrows, size int) {
+	info := t.GetInfo(table)
+	if info == nil {
+		panic("nonexistent table: " + table)
+	}
+	return info.Nrows, info.Size
+}
+
 func (t *tran) GetSchema(table string) *schema.Schema {
+	if st := getSchemaTable(table); st != nil {
+		return st.schema()
+	}
 	return &t.getSchema(table).Schema
 }
 
@@ -63,20 +103,20 @@ func (t *tran) GetAllInfo() []*meta.Info {
 	return slices.AppendSeq(make([]*meta.Info, 0, 32), t.meta.Infos())
 }
 
-func (t *tran) GetAllSchema() []*meta.Schema {
-	return slices.AppendSeq(make([]*meta.Schema, 0, 32), t.meta.Tables())
+func (t *tran) Infos() iter.Seq[*meta.Info] {
+	return t.meta.Infos()
 }
 
-func (t *tran) GetAllViews() []string {
-	defs := make([]string, 0, 16)
-	for name, def := range t.meta.Views() {
-		defs = append(defs, name, def)
-	}
-	return defs
+func (t *tran) Schemas() iter.Seq[*meta.Schema] {
+	return t.meta.Tables()
+}
+
+func (t *tran) Views() iter.Seq2[string, string] {
+	return t.meta.Views()
 }
 
 func (t *tran) GetView(name string) string {
-	return t.db.GetView(name)
+	return t.meta.GetView(name)
 }
 
 func (t *tran) GetStore() *stor.Stor {
@@ -84,7 +124,11 @@ func (t *tran) GetStore() *stor.Stor {
 }
 
 func (t *tran) BusyAdd(col string, weight int) {
-	t.db.busy.Add(col, weight)
+	t.db.BusyAdd(col, weight)
+}
+
+func (t *tran) BusyAddScan(table string, index, cost int) {
+	t.db.busyAddScan(table, index, cost)
 }
 
 func (t *tran) Stats() stats.Stats {
@@ -102,9 +146,9 @@ type ReadTran struct {
 
 var nextReadTran atomic.Int32
 
-func (db *Database) NewReadTran() *ReadTran {
+func (db *Database) NewReadTran(perms *core.Perms) *ReadTran {
 	state := db.GetState()
-	return &ReadTran{db: db, meta: state.Meta,
+	return &ReadTran{db: db, perms: perms, meta: state.Meta,
 		num: int(nextReadTran.Add(2))} // even
 }
 
@@ -149,25 +193,35 @@ func (t *ReadTran) ColToFld(table, col string) int {
 }
 
 func (t *ReadTran) RangeFrac(table string, iIndex int, org, end string) float64 {
+	if st := getSchemaTable(table); st != nil {
+		return st.rangeFrac(t, iIndex, org, end)
+	}
 	info := t.meta.GetRoInfo(table)
 	idx := info.Indexes[iIndex]
 	return idx.RangeFrac(org, end, info.Nrows, info.BtreeNrows)
 }
 
-// Lookup returns the DbRec for a key, or nil if not found
-func (t *ReadTran) Lookup(table string, iIndex int, key string) *core.DbRec {
+// Lookup returns the Record for a key, or "" if not found
+func (t *ReadTran) Lookup(table string, iIndex int, key string) core.Record {
+	if st := getSchemaTable(table); st != nil {
+		return st.lookup(t, iIndex, key)
+	}
 	idx := t.meta.GetRoInfo(table).Indexes[iIndex]
 	off := idx.Lookup(key)
 	if off == 0 {
-		return nil
+		return ""
 	}
-	return &core.DbRec{Off: off, Record: t.GetRecord(off)}
+	return t.GetRecord(off)
 }
 
-// IndexIter returns a SimpleIter
-// for read-only transactions with a single btree (no layers).
-// Otherwise, it returns OverIter.
+// IndexIter returns an IndexIter:
+// SimpleIter for read-only transactions with a single btree (no layers),
+// OverIter for update transactions of multiple layers.
 func (t *ReadTran) IndexIter(table string, iIndex int) index.IndexIter {
+	t.CheckPerm(table, core.PermRead)
+	if st := getSchemaTable(table); st != nil {
+		return st.indexIter(t, iIndex)
+	}
 	ti := t.meta.GetRoInfo(table)
 	if ti == nil {
 		panic("nonexistent table: " + table)
@@ -225,6 +279,8 @@ func (t *ReadTran) Asof(asof int64) int64 {
 		return 0
 	}
 	t.meta = state.Meta
+	t.scache = nil // schema may have changed, re-resolve on next access
+	t.noSchemaCache = true
 	t.asof = state.Asof
 	t.off = state.Off
 	return t.asof
@@ -250,14 +306,14 @@ type UpdateTran struct {
 	writeCount int
 }
 
-func (db *Database) NewUpdateTran() *UpdateTran {
+func (db *Database) NewUpdateTran(perms *core.Perms) *UpdateTran {
 	db.ckOpen()
 	ct := db.ck.StartTran()
 	if ct == nil {
 		return nil
 	}
 	meta := ct.state.Meta.Mutable()
-	return &UpdateTran{ct: ct, db: db, meta: meta}
+	return &UpdateTran{ct: ct, db: db, perms: perms, meta: meta}
 }
 
 func (t *UpdateTran) String() string {
@@ -315,14 +371,22 @@ func (t *UpdateTran) num() int {
 	return t.ct.start
 }
 
-// Lookup returns the DbRec for a key, or nil if not found
-func (t *UpdateTran) Lookup(table string, iIndex int, key string) *core.DbRec {
+// Lookup returns the Record for a key, or "" if not found
+func (t *UpdateTran) Lookup(table string, iIndex int, key string) core.Record {
+	if st := getSchemaTable(table); st != nil {
+		return st.lookup(&t.ReadTran, iIndex, key)
+	}
 	t.Read(table, iIndex, key, key)
 	return t.ReadTran.Lookup(table, iIndex, key)
 }
 
-// IndexIter on UpdateTran always returns an OverIter
+// IndexIter on UpdateTran returns an OverIter
+// except for schema tables which have no overlays to track.
 func (t *UpdateTran) IndexIter(table string, iIndex int) index.IndexIter {
+	t.CheckPerm(table, core.PermRead)
+	if st := getSchemaTable(table); st != nil {
+		return st.indexIter(&t.ReadTran, iIndex)
+	}
 	return index.NewOverIter(table, iIndex)
 }
 
@@ -341,6 +405,10 @@ func (t *UpdateTran) write() {
 }
 
 func (t *UpdateTran) Output(th *core.Thread, table string, rec core.Record) {
+	if IsSchemaTable(table) {
+		panic("can't output to schema table")
+	}
+	t.CheckPerm(table, core.PermWrite)
 	if t.db.corrupted.Load() {
 		return // prevent appending to database
 	}
@@ -381,7 +449,7 @@ func (t *UpdateTran) Output(th *core.Thread, table string, rec core.Record) {
 		}
 	}()
 	ti.Nrows++
-	ti.Size += int64(n)
+	ti.Size += n
 	t.db.CallTrigger(th, t, table, "", rec)
 }
 
@@ -439,11 +507,16 @@ func (t *ReadTran) fkeyOutputExists(table string, iIndex int, key string) bool {
 }
 
 func (t *UpdateTran) Delete(th *core.Thread, table string, off uint64) {
+	t.CheckPerm(table, core.PermWrite)
+	t.delete(th, table, off)
+}
+
+func (t *UpdateTran) delete(th *core.Thread, table string, off uint64) {
 	trace.Dbms.Println("tran Delete", table, off)
 	t.write()
 	ts := t.getSchema(table)
 	rec := t.GetRecord(off)
-	n := int64(rec.Len())
+	n := rec.Len()
 	keys := make([]string, len(ts.Indexes))
 	for i := range ts.Indexes {
 		is := ts.Indexes[i].Ixspec
@@ -555,7 +628,7 @@ func (t *UpdateTran) fkeyDeleteCascade(th *core.Thread, ts *meta.Schema, i int, 
 			iter := t.cascadeRange(fkth, encoded, key, len(ix.Columns))
 			ft := fkeyTran{t}
 			for iter.Next(ft); !iter.Eof(); iter.Next(ft) {
-				t.Delete(th, fkth.Table, iter.CurOff())
+				t.delete(th, fkth.Table, iter.CurOff())
 			}
 		}
 	}
@@ -581,6 +654,7 @@ func (fkeyTran) Read(string, int, string, string) {
 }
 
 func (t *UpdateTran) Update(th *core.Thread, table string, oldoff uint64, newrec core.Record) uint64 {
+	t.CheckPerm(table, core.PermWrite)
 	t.write()
 	return t.update(th, table, oldoff, newrec, true)
 }
@@ -621,8 +695,8 @@ func (t *UpdateTran) update(th *core.Thread, table string, oldoff uint64, newrec
 	}
 	t.ck(t.db.ck.Update(t.ct, table, oldoff, oldkeys, newkeys))
 	ti = t.getRwInfo(table)
-	d := int64(len(newrec)) - int64(len(oldrec))
-	assert.That(int64(ti.Size)+d > 0)
+	d := len(newrec) - len(oldrec)
+	assert.That(ti.Size+d > 0)
 	ti.Size = ti.Size + d
 	func() {
 		defer func() {

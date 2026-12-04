@@ -21,18 +21,17 @@ func TestDeleteCodeTool(t *testing.T) {
 	db.CheckerSync()
 	db19.StartConcur(db, 50*time.Millisecond)
 	dbmsLocal := dbms.NewDbmsLocal(db)
-	core.GetDbms = func() core.IDbms { return dbmsLocal }
 
-	dbmsLocal.Admin("create stdlib (name, text, lib_before_text, lib_modified, group, num, parent) key(num) key(name, group)", nil)
+	dbmsLocal.AdminTest("create stdlib (name, text, lib_before_text, lib_modified, group, num, parent) key(num) key(name, group)")
 
-	th := core.NewThread(core.MainThread)
-	tran := dbmsLocal.Transaction(true)
+	th := core.NewThread(dbmsLocal, nil)
+	tran := dbmsLocal.Transaction(true, core.AllPerms)
 	n := tran.Action(th, "insert { name: 'Foo', text: 'function(){}', lib_before_text: '', lib_modified: #20200101, group: -1, num: 1, parent: 0 } into stdlib")
 	assert.This(n).Is(1)
 	tran.Complete()
 	th.Close()
 
-	ctx := context.WithValue(context.Background(), approvalFnKey{}, func(before, after string) (bool, error) {
+	ctx := context.WithValue(testToolContext(dbmsLocal), approvalFnKey{}, func(before, after string) (bool, error) {
 		return true, nil
 	})
 
@@ -61,12 +60,12 @@ func TestDeleteCodeTool(t *testing.T) {
 	assert.This(res.Action).Is("deleted")
 
 	// verify delete
-	th2 := core.NewThread(core.MainThread)
+	th2 := core.NewThread(dbmsLocal, nil)
 	defer th2.Close()
-	tran2 := dbmsLocal.Transaction(false)
+	tran2 := dbmsLocal.Transaction(false, core.AllPerms)
 	q := tran2.Query("stdlib where group = -1 and name = 'Foo'", nil)
-	row, _ := q.Get(th2, core.Next)
-	assert.That(row == nil)
+	row, _, _ := q.Get(th2, core.Next)
+	assert.That(row.Eof())
 	tran2.Complete()
 	th2.Close()
 }
@@ -77,18 +76,17 @@ func TestDeleteCodeTool_SoftDeleteCommitted(t *testing.T) {
 	db.CheckerSync()
 	db19.StartConcur(db, 50*time.Millisecond)
 	dbmsLocal := dbms.NewDbmsLocal(db)
-	core.GetDbms = func() core.IDbms { return dbmsLocal }
 
-	dbmsLocal.Admin("create stdlib (name, text, path, lib_before_text, lib_before_path, lib_modified, lib_committed, group, num, parent) key(num) key(name, group)", nil)
+	dbmsLocal.AdminTest("create stdlib (name, text, path, lib_before_text, lib_before_path, lib_modified, lib_committed, group, num, parent) key(num) key(name, group)")
 
-	th := core.NewThread(core.MainThread)
-	tran := dbmsLocal.Transaction(true)
+	th := core.NewThread(dbmsLocal, nil)
+	tran := dbmsLocal.Transaction(true, core.AllPerms)
 	n := tran.Action(th, "insert { name: 'Foo', text: 'function(){}', path: 'A/B', lib_before_text: '', lib_before_path: '', lib_modified: #20200101, lib_committed: #20240203, group: -1, num: 1, parent: 0 } into stdlib")
 	assert.This(n).Is(1)
 	tran.Complete()
 	th.Close()
 
-	ctx := context.WithValue(context.Background(), approvalFnKey{}, func(before, after string) (bool, error) {
+	ctx := context.WithValue(testToolContext(dbmsLocal), approvalFnKey{}, func(before, after string) (bool, error) {
 		return true, nil
 	})
 
@@ -100,18 +98,18 @@ func TestDeleteCodeTool_SoftDeleteCommitted(t *testing.T) {
 	assert.This(res.Name).Is("Foo")
 	assert.This(res.Action).Is("soft-deleted")
 
-	th2 := core.NewThread(core.MainThread)
+	th2 := core.NewThread(dbmsLocal, nil)
 	defer th2.Close()
-	tran2 := dbmsLocal.Transaction(false)
+	tran2 := dbmsLocal.Transaction(false, core.AllPerms)
 
 	q1 := tran2.Query("stdlib where group = -1 and name = 'Foo'", nil)
-	row1, _ := q1.Get(th2, core.Next)
-	assert.That(row1 == nil)
+	row1, _, _ := q1.Get(th2, core.Next)
+	assert.That(row1.Eof())
 
 	q2 := tran2.Query("stdlib where group = -2 and name = 'Foo'", nil)
 	hdr2 := q2.Header()
-	row2, _ := q2.Get(th2, core.Next)
-	assert.That(row2 != nil)
+	row2, _, _ := q2.Get(th2, core.Next)
+	assert.That(!row2.Eof())
 
 	st := core.NewSuTran(tran2, false)
 	assert.This(core.ToStr(row2.GetVal(hdr2, "text", th2, st))).Is("function(){}")

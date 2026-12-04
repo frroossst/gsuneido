@@ -107,7 +107,7 @@ func dirEntries(path string, justfiles, details bool) iter.Seq[Value] {
 					if ent.IsDir() {
 						suffix = "/"
 					}
-					var entry Value = SuStr(ent.Name() + suffix)
+					var entry = StrCat(ent.Name(), suffix)
 					if details {
 						info, err := ent.Info()
 						if err != nil {
@@ -117,9 +117,9 @@ func dirEntries(path string, justfiles, details bool) iter.Seq[Value] {
 							panic(fmt.Sprint("Dir: ", err))
 						}
 						ob := &SuObject{}
-						ob.Set(SuStr("name"), entry)
-						ob.Set(SuStr("size"), Int64Val(info.Size()))
-						ob.Set(SuStr("date"), FromGoTime(info.ModTime()))
+						ob.Set(StrVal("name"), entry)
+						ob.Set(StrVal("size"), IntVal(info.Size()))
+						ob.Set(StrVal("date"), FromGoTime(info.ModTime()))
 						entry = ob
 					}
 					if !yield(entry) {

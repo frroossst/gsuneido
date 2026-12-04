@@ -4,11 +4,8 @@
 package meta
 
 import (
-	"math"
-
 	"github.com/apmckinlay/gsuneido/db19/index"
 	"github.com/apmckinlay/gsuneido/db19/index/btree"
-	"github.com/apmckinlay/gsuneido/db19/meta/schema"
 	"github.com/apmckinlay/gsuneido/db19/stor"
 	"github.com/apmckinlay/gsuneido/util/assert"
 	"github.com/apmckinlay/gsuneido/util/hamt"
@@ -22,9 +19,9 @@ type Info struct {
 	Table      string
 	Indexes    []*index.Overlay
 	Nrows      int
-	Size       int64
+	Size       int
 	BtreeNrows int
-	BtreeSize  int64
+	BtreeSize  int
 	// Deltas tracks the count & size changes per layer
 	// parallel to the Indexes Overlay layers.
 	// Deltas + BtreeNrows/Size should equal Nrows/Size
@@ -39,10 +36,10 @@ type Info struct {
 
 type Delta struct {
 	Nrows int
-	Size  int64
+	Size  int
 }
 
-func NewInfo(table string, indexes []*index.Overlay, nrows int, size int64) *Info {
+func NewInfo(table string, indexes []*index.Overlay, nrows int, size int) *Info {
 	return &Info{Table: table, Indexes: indexes, Deltas: []Delta{{}},
 		Nrows: nrows, Size: size, BtreeNrows: nrows, BtreeSize: size}
 }
@@ -122,28 +119,6 @@ func (ti *Info) Check() {
 	}
 	assert.That(sum.Nrows == ti.Nrows)
 	assert.That(sum.Size == ti.Size)
-}
-
-// SmallestKeyIndex returns the index of the smallest key (mode 'k') index.
-// Smallest is based first on btree treeLevels, then on number of columns.
-func (ti *Info) SmallestKeyIndex(schemaIndexes []schema.Index) int {
-	best := -1
-	bestLevels := math.MaxInt
-	bestCols := math.MaxInt
-	for i := range ti.Indexes {
-		if schemaIndexes[i].Mode != 'k' {
-			continue
-		}
-		levels := ti.Indexes[i].BtreeLevels()
-		cols := len(schemaIndexes[i].Columns)
-		if levels < bestLevels || (levels == bestLevels && cols < bestCols) {
-			best = i
-			bestLevels = levels
-			bestCols = cols
-		}
-	}
-	assert.That(best != -1) // there should always be at least one key index
-	return best
 }
 
 //-------------------------------------------------------------------

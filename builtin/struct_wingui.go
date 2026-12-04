@@ -141,7 +141,7 @@ func (*suRect) updateStruct(ob Value, p unsafe.Pointer) {
 func rect(_ *Thread, args []Value) Value {
 	r := toRect(args[0])
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(r)), nRect)
-	return SuStr(hacks.BStoS(buf))
+	return StrVal(hacks.BStoS(buf))
 }
 
 //-------------------------------------------------------------------
@@ -164,10 +164,10 @@ type stMinMaxInfo struct {
 func (typ *suMinMaxInfo) fromStruct(p unsafe.Pointer) Value {
 	mmi := (*stMinMaxInfo)(p)
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("maxSize"), fromPoint(&mmi.maxSize, nil))
-	ob.Put(nil, SuStr("maxPosition"), fromPoint(&mmi.maxPosition, nil))
-	ob.Put(nil, SuStr("minTrackSize"), fromPoint(&mmi.minTrackSize, nil))
-	ob.Put(nil, SuStr("maxTrackSize"), fromPoint(&mmi.maxTrackSize, nil))
+	ob.Put(nil, StrVal("maxSize"), fromPoint(&mmi.maxSize, nil))
+	ob.Put(nil, StrVal("maxPosition"), fromPoint(&mmi.maxPosition, nil))
+	ob.Put(nil, StrVal("minTrackSize"), fromPoint(&mmi.minTrackSize, nil))
+	ob.Put(nil, StrVal("maxTrackSize"), fromPoint(&mmi.maxTrackSize, nil))
 	return ob
 }
 
@@ -201,9 +201,9 @@ func NMHDR(a Value) Value {
 
 func fromNMHdr(nmh *stNMHdr) *SuObject {
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("hwndFrom"), IntVal(int(nmh.hwndFrom)))
-	ob.Put(nil, SuStr("idFrom"), IntVal(int(nmh.idFrom)))
-	ob.Put(nil, SuStr("code"), IntVal(int(nmh.code)))
+	ob.Put(nil, StrVal("hwndFrom"), IntVal(nmh.hwndFrom))
+	ob.Put(nil, StrVal("idFrom"), IntVal(nmh.idFrom))
+	ob.Put(nil, StrVal("code"), IntVal(nmh.code))
 	return ob
 }
 
@@ -223,25 +223,25 @@ func NMTVDISPINFO(a Value) Value {
 	}
 	di := (*stNMTVDispInfo)(toptr(adr))
 	ob := fromNMHdr(&di.nmhdr)
-	ob.Put(nil, SuStr("nmhdr"), fromNMHdr(&di.nmhdr))
+	ob.Put(nil, StrVal("nmhdr"), fromNMHdr(&di.nmhdr))
 	tvi := fromTVItem(&di.item)
-	tvi.Put(nil, SuStr("pszText"), ptrZstr(di.item.pszText, 1024))
-	ob.Put(nil, SuStr("item"), tvi)
+	tvi.Put(nil, StrVal("pszText"), ptrZstr(di.item.pszText, 1024))
+	ob.Put(nil, StrVal("item"), tvi)
 	return ob
 }
 
 func fromTVItem(tvi *stTVItem) *SuObject {
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("mask"), IntVal(int(tvi.mask)))
-	ob.Put(nil, SuStr("hItem"), IntVal(int(tvi.hItem)))
-	ob.Put(nil, SuStr("state"), IntVal(int(tvi.state)))
-	ob.Put(nil, SuStr("stateMask"), IntVal(int(tvi.stateMask)))
+	ob.Put(nil, StrVal("mask"), IntVal(tvi.mask))
+	ob.Put(nil, StrVal("hItem"), IntVal(tvi.hItem))
+	ob.Put(nil, StrVal("state"), IntVal(tvi.state))
+	ob.Put(nil, StrVal("stateMask"), IntVal(tvi.stateMask))
 	// pszText must be handled by caller
-	ob.Put(nil, SuStr("cchTextMax"), IntVal(int(tvi.cchTextMax)))
-	ob.Put(nil, SuStr("iImage"), IntVal(int(tvi.iImage)))
-	ob.Put(nil, SuStr("iSelectedImage"), IntVal(int(tvi.iSelectedImage)))
-	ob.Put(nil, SuStr("cChildren"), IntVal(int(tvi.cChildren)))
-	ob.Put(nil, SuStr("lParam"), IntVal(int(tvi.lParam)))
+	ob.Put(nil, StrVal("cchTextMax"), IntVal(tvi.cchTextMax))
+	ob.Put(nil, StrVal("iImage"), IntVal(tvi.iImage))
+	ob.Put(nil, StrVal("iSelectedImage"), IntVal(tvi.iSelectedImage))
+	ob.Put(nil, StrVal("cChildren"), IntVal(tvi.cChildren))
+	ob.Put(nil, StrVal("lParam"), IntVal(tvi.lParam))
 	return ob
 }
 
@@ -261,13 +261,13 @@ type suNMTVDISPINFO struct {
 func (*suNMTVDISPINFO) fromStruct(p unsafe.Pointer) Value {
 	x := (*stNMTVDispInfo)(p)
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("hdr"), fromNMHdr(&x.nmhdr))
-	ob.Put(nil, SuStr("item"), fromTVItem(&x.item))
+	ob.Put(nil, StrVal("hdr"), fromNMHdr(&x.nmhdr))
+	ob.Put(nil, StrVal("item"), fromTVItem(&x.item))
 	return ob
 }
 
 func (*suNMTVDISPINFO) updateStruct(ob Value, p unsafe.Pointer) {
-	tvi := ob.Get(nil, SuStr("item"))
+	tvi := ob.Get(nil, StrVal("item"))
 	x := (*stNMTVDispInfo)(p)
 	x.item.mask = getUint32(tvi, "mask")
 	x.item.hItem = getUintptr(tvi, "hItem")
@@ -301,12 +301,12 @@ type suNMTTDISPINFO struct {
 func (*suNMTTDISPINFO) fromStruct(p unsafe.Pointer) Value {
 	x := (*stNMTTDispInfo)(p)
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("hdr"), fromNMHdr(&x.hdr))
-	ob.Put(nil, SuStr("szText"), bufZstr(x.szText[:]))
-	ob.Put(nil, SuStr("lpszText"), IntVal(int(x.lpszText)))
-	ob.Put(nil, SuStr("hinst"), IntVal(int(x.hinst)))
-	ob.Put(nil, SuStr("uFlags"), IntVal(int(x.uFlags)))
-	ob.Put(nil, SuStr("lParam"), IntVal(int(x.lParam)))
+	ob.Put(nil, StrVal("hdr"), fromNMHdr(&x.hdr))
+	ob.Put(nil, StrVal("szText"), bufZstr(x.szText[:]))
+	ob.Put(nil, StrVal("lpszText"), IntVal(x.lpszText))
+	ob.Put(nil, StrVal("hinst"), IntVal(x.hinst))
+	ob.Put(nil, StrVal("uFlags"), IntVal(x.uFlags))
+	ob.Put(nil, StrVal("lParam"), IntVal(x.lParam))
 	return ob
 }
 
@@ -346,14 +346,14 @@ func NMHEADER(a Value) Value {
 	}
 	x := (*stNMHeader)(toptr(adr))
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("hdr"), fromNMHdr(&x.hdr))
-	ob.Put(nil, SuStr("iItem"), IntVal(int(x.iItem)))
-	ob.Put(nil, SuStr("iButton"), IntVal(int(x.iButton)))
+	ob.Put(nil, StrVal("hdr"), fromNMHdr(&x.hdr))
+	ob.Put(nil, StrVal("iItem"), IntVal(x.iItem))
+	ob.Put(nil, StrVal("iButton"), IntVal(x.iButton))
 	if x.pitem != nil {
 		hdi := fromHdItem(x.pitem, &SuObject{})
-		hdi.Put(nil, SuStr("pszText"),
-			IntVal(int(uintptr(unsafe.Pointer(x.pitem.pszText)))))
-		ob.Put(nil, SuStr("pitem"), hdi)
+		hdi.Put(nil, StrVal("pszText"),
+			IntVal(uintptr(unsafe.Pointer(x.pitem.pszText))))
+		ob.Put(nil, StrVal("pitem"), hdi)
 	}
 	return ob
 }
@@ -377,11 +377,11 @@ func NMTREEVIEW(a Value) Value {
 	}
 	x := (*stNMTreeView)(toptr(adr))
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("hdr"), fromNMHdr(&x.hdr))
-	ob.Put(nil, SuStr("action"), IntVal(int(x.action)))
-	ob.Put(nil, SuStr("itemOld"), fromTVItem(&x.itemOld))
-	ob.Put(nil, SuStr("itemNew"), fromTVItem(&x.itemNew))
-	ob.Put(nil, SuStr("ptDrag"), fromPoint(&x.ptDrag, nil))
+	ob.Put(nil, StrVal("hdr"), fromNMHdr(&x.hdr))
+	ob.Put(nil, StrVal("action"), IntVal(x.action))
+	ob.Put(nil, StrVal("itemOld"), fromTVItem(&x.itemOld))
+	ob.Put(nil, StrVal("itemNew"), fromTVItem(&x.itemNew))
+	ob.Put(nil, StrVal("ptDrag"), fromPoint(&x.ptDrag, nil))
 	return ob
 }
 
@@ -402,9 +402,9 @@ func NMTVKEYDOWN(a Value) Value {
 	}
 	x := (*stNMTVKeyDown)(toptr(adr))
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("hdr"), fromNMHdr(&x.hdr))
-	ob.Put(nil, SuStr("wVKey"), IntVal(int(x.wVKey)))
-	ob.Put(nil, SuStr("flags"), IntVal(int(x.flags)))
+	ob.Put(nil, StrVal("hdr"), fromNMHdr(&x.hdr))
+	ob.Put(nil, StrVal("wVKey"), IntVal(x.wVKey))
+	ob.Put(nil, StrVal("flags"), IntVal(x.flags))
 	return ob
 }
 
@@ -420,49 +420,16 @@ func long(_ *Thread, args []Value) Value {
 	n := getInt32(args[0], "x")
 	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], uint32(n))
-	return SuStr(string(buf[:]))
+	return StrVal(string(buf[:]))
 }
 
 //-------------------------------------------------------------------
-
-var _ = Global.Builtin("ACCEL",
-	&callableStruct{suStructGlobal{size: int(unsafe.Sizeof(stAccel{})),
-		SuBuiltin: SuBuiltin{
-			BuiltinParams: BuiltinParams{ParamSpec: ParamSpec1},
-			Fn:            accel}}})
 
 type stAccel struct {
 	fVirt byte
 	_     byte
 	key   int16
 	cmd   int16
-}
-
-const nAccel = unsafe.Sizeof(stAccel{})
-
-func accel(_ *Thread, args []Value) Value {
-	arg := args[0]
-	if a, ok := arg.ToInt(); ok {
-		// address => ob
-		if a == 0 {
-			return False
-		}
-		ac := (*stAccel)(toptr(a))
-		ob := &SuObject{}
-		ob.Put(nil, SuStr("fVirt"), IntVal(int(ac.fVirt)))
-		ob.Put(nil, SuStr("key"), IntVal(int(ac.key)))
-		ob.Put(nil, SuStr("cmd"), IntVal(int(ac.cmd)))
-		return ob
-	}
-	// else ob => string
-	ac := stAccel{
-		fVirt: byte(getInt(arg, "fVirt")),
-		key:   int16(getInt(arg, "key")),
-		cmd:   int16(getInt(arg, "cmd")),
-	}
-	buf := make([]byte, nAccel)
-	copy(buf, (*(*[nAccel]byte)(unsafe.Pointer(&ac)))[:])
-	return SuStr(hacks.BStoS(buf))
 }
 
 //-------------------------------------------------------------------
@@ -512,31 +479,31 @@ func SCNotificationText(a Value) Value {
 	}
 	scn := (*stSCNotification)(toptr(adr))
 	ob := fromSCNotification(scn)
-	ob.Put(nil, SuStr("text"), ptrZstr(scn.text, 1024))
+	ob.Put(nil, StrVal("text"), ptrZstr(scn.text, 1024))
 	return ob
 }
 
 func fromSCNotification(scn *stSCNotification) *SuObject {
 	ob := fromNMHdr(&scn.nmhdr)
-	ob.Put(nil, SuStr("position"), IntVal(int(scn.position)))
-	ob.Put(nil, SuStr("ch"), IntVal(int(scn.ch)))
-	ob.Put(nil, SuStr("modifiers"), IntVal(int(scn.modifiers)))
-	ob.Put(nil, SuStr("modificationType"), IntVal(int(scn.modificationType)))
+	ob.Put(nil, StrVal("position"), IntVal(scn.position))
+	ob.Put(nil, StrVal("ch"), IntVal(scn.ch))
+	ob.Put(nil, StrVal("modifiers"), IntVal(scn.modifiers))
+	ob.Put(nil, StrVal("modificationType"), IntVal(scn.modificationType))
 	// NOT scn.text
-	ob.Put(nil, SuStr("length"), IntVal(int(scn.length)))
-	ob.Put(nil, SuStr("linesAdded"), IntVal(int(scn.linesAdded)))
-	ob.Put(nil, SuStr("message"), IntVal(int(scn.message)))
-	ob.Put(nil, SuStr("wParam"), IntVal(int(scn.wParam)))
-	ob.Put(nil, SuStr("lParam"), IntVal(int(scn.lParam)))
-	ob.Put(nil, SuStr("line"), IntVal(int(scn.line)))
-	ob.Put(nil, SuStr("foldLevelNow"), IntVal(int(scn.foldLevelNow)))
-	ob.Put(nil, SuStr("foldLevelPrev"), IntVal(int(scn.foldLevelPrev)))
-	ob.Put(nil, SuStr("margin"), IntVal(int(scn.margin)))
-	ob.Put(nil, SuStr("listType"), IntVal(int(scn.listType)))
-	ob.Put(nil, SuStr1("x"), IntVal(int(scn.x)))
-	ob.Put(nil, SuStr1("y"), IntVal(int(scn.y)))
-	ob.Put(nil, SuStr("token"), IntVal(int(scn.token)))
-	ob.Put(nil, SuStr("updated"), IntVal(int(scn.updated)))
+	ob.Put(nil, StrVal("length"), IntVal(scn.length))
+	ob.Put(nil, StrVal("linesAdded"), IntVal(scn.linesAdded))
+	ob.Put(nil, StrVal("message"), IntVal(scn.message))
+	ob.Put(nil, StrVal("wParam"), IntVal(scn.wParam))
+	ob.Put(nil, StrVal("lParam"), IntVal(scn.lParam))
+	ob.Put(nil, StrVal("line"), IntVal(scn.line))
+	ob.Put(nil, StrVal("foldLevelNow"), IntVal(scn.foldLevelNow))
+	ob.Put(nil, StrVal("foldLevelPrev"), IntVal(scn.foldLevelPrev))
+	ob.Put(nil, StrVal("margin"), IntVal(scn.margin))
+	ob.Put(nil, StrVal("listType"), IntVal(scn.listType))
+	ob.Put(nil, StrVal("x"), IntVal(scn.x))
+	ob.Put(nil, StrVal("y"), IntVal(scn.y))
+	ob.Put(nil, StrVal("token"), IntVal(scn.token))
+	ob.Put(nil, StrVal("updated"), IntVal(scn.updated))
 	return ob
 }
 
@@ -563,15 +530,15 @@ func DRAWITEMSTRUCT(a Value) Value {
 	}
 	dis := (*stDrawItemStruct)(toptr(adr))
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("CtlType"), IntVal(int(dis.CtlType)))
-	ob.Put(nil, SuStr("CtlID"), IntVal(int(dis.CtlID)))
-	ob.Put(nil, SuStr("itemID"), IntVal(int(dis.itemID)))
-	ob.Put(nil, SuStr("itemAction"), IntVal(int(dis.itemAction)))
-	ob.Put(nil, SuStr("itemState"), IntVal(int(dis.itemState)))
-	ob.Put(nil, SuStr("hwndItem"), IntVal(int(dis.hwndItem)))
-	ob.Put(nil, SuStr("hDC"), IntVal(int(dis.hDC)))
-	ob.Put(nil, SuStr("rcItem"), fromRect(&dis.rcItem, nil))
-	ob.Put(nil, SuStr("itemData"), IntVal(int(dis.itemData)))
+	ob.Put(nil, StrVal("CtlType"), IntVal(dis.CtlType))
+	ob.Put(nil, StrVal("CtlID"), IntVal(dis.CtlID))
+	ob.Put(nil, StrVal("itemID"), IntVal(dis.itemID))
+	ob.Put(nil, StrVal("itemAction"), IntVal(dis.itemAction))
+	ob.Put(nil, StrVal("itemState"), IntVal(dis.itemState))
+	ob.Put(nil, StrVal("hwndItem"), IntVal(dis.hwndItem))
+	ob.Put(nil, StrVal("hDC"), IntVal(dis.hDC))
+	ob.Put(nil, StrVal("rcItem"), fromRect(&dis.rcItem, nil))
+	ob.Put(nil, StrVal("itemData"), IntVal(dis.itemData))
 	return ob
 }
 
@@ -586,12 +553,12 @@ func MSG(a Value) Value {
 	}
 	msg := (*stMsg)(toptr(adr))
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("hwnd"), IntVal(int(msg.hwnd)))
-	ob.Put(nil, SuStr("message"), IntVal(int(msg.message)))
-	ob.Put(nil, SuStr("wParam"), IntVal(int(msg.wParam)))
-	ob.Put(nil, SuStr("lParam"), IntVal(int(msg.lParam)))
-	ob.Put(nil, SuStr("time"), IntVal(int(msg.time)))
-	ob.Put(nil, SuStr("pt"), fromPoint(&msg.pt, nil))
+	ob.Put(nil, StrVal("hwnd"), IntVal(msg.hwnd))
+	ob.Put(nil, StrVal("message"), IntVal(msg.message))
+	ob.Put(nil, StrVal("wParam"), IntVal(msg.wParam))
+	ob.Put(nil, StrVal("lParam"), IntVal(msg.lParam))
+	ob.Put(nil, StrVal("time"), IntVal(msg.time))
+	ob.Put(nil, StrVal("pt"), fromPoint(&msg.pt, nil))
 	return ob
 }
 
@@ -606,11 +573,11 @@ func CWPRETSTRUCT(a Value) Value {
 	}
 	x := (*stCWPRetStruct)(toptr(adr))
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("lResult"), IntVal(int(x.lResult)))
-	ob.Put(nil, SuStr("lParam"), IntVal(int(x.lParam)))
-	ob.Put(nil, SuStr("wParam"), IntVal(int(x.wParam)))
-	ob.Put(nil, SuStr("message"), IntVal(int(x.message)))
-	ob.Put(nil, SuStr("hwnd"), IntVal(int(x.hwnd)))
+	ob.Put(nil, StrVal("lResult"), IntVal(x.lResult))
+	ob.Put(nil, StrVal("lParam"), IntVal(x.lParam))
+	ob.Put(nil, StrVal("wParam"), IntVal(x.wParam))
+	ob.Put(nil, StrVal("message"), IntVal(x.message))
+	ob.Put(nil, StrVal("hwnd"), IntVal(x.hwnd))
 	return ob
 }
 
@@ -633,20 +600,20 @@ func NMLVDISPINFO(a Value) Value {
 	}
 	x := (*stNMLVDispInfo)(toptr(adr))
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("hdr"), fromNMHdr(&x.hdr))
+	ob.Put(nil, StrVal("hdr"), fromNMHdr(&x.hdr))
 	item := &SuObject{}
-	item.Put(nil, SuStr("mask"), IntVal(int(x.item.mask)))
-	item.Put(nil, SuStr("iItem"), IntVal(int(x.item.iItem)))
-	item.Put(nil, SuStr("iSubItem"), IntVal(int(x.item.iSubItem)))
-	item.Put(nil, SuStr("state"), IntVal(int(x.item.state)))
-	item.Put(nil, SuStr("stateMask"), IntVal(int(x.item.stateMask)))
-	item.Put(nil, SuStr("pszText"),
-		IntVal(int(uintptr(unsafe.Pointer(x.item.pszText)))))
-	item.Put(nil, SuStr("cchTextMax"), IntVal(int(x.item.cchTextMax)))
-	item.Put(nil, SuStr("iImage"), IntVal(int(x.item.iImage)))
-	item.Put(nil, SuStr("lParam"), IntVal(int(x.item.lParam)))
-	item.Put(nil, SuStr("iIndent"), IntVal(int(x.item.iIndent)))
-	ob.Put(nil, SuStr("item"), item)
+	item.Put(nil, StrVal("mask"), IntVal(x.item.mask))
+	item.Put(nil, StrVal("iItem"), IntVal(x.item.iItem))
+	item.Put(nil, StrVal("iSubItem"), IntVal(x.item.iSubItem))
+	item.Put(nil, StrVal("state"), IntVal(x.item.state))
+	item.Put(nil, StrVal("stateMask"), IntVal(x.item.stateMask))
+	item.Put(nil, StrVal("pszText"),
+		IntVal(uintptr(unsafe.Pointer(x.item.pszText))))
+	item.Put(nil, StrVal("cchTextMax"), IntVal(x.item.cchTextMax))
+	item.Put(nil, StrVal("iImage"), IntVal(x.item.iImage))
+	item.Put(nil, StrVal("lParam"), IntVal(x.item.lParam))
+	item.Put(nil, StrVal("iIndent"), IntVal(x.item.iIndent))
+	ob.Put(nil, StrVal("item"), item)
 	return ob
 }
 
@@ -666,14 +633,14 @@ func NMLISTVIEW(a Value) Value {
 	}
 	x := (*stNMListView)(toptr(adr))
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("hdr"), fromNMHdr(&x.hdr))
-	ob.Put(nil, SuStr("iItem"), IntVal(int(x.iItem)))
-	ob.Put(nil, SuStr("iSubItem"), IntVal(int(x.iSubItem)))
-	ob.Put(nil, SuStr("uNewState"), IntVal(int(x.uNewState)))
-	ob.Put(nil, SuStr("uOldState"), IntVal(int(x.uOldState)))
-	ob.Put(nil, SuStr("uChanged"), IntVal(int(x.uChanged)))
-	ob.Put(nil, SuStr("ptAction"), fromPoint(&x.ptAction, nil))
-	ob.Put(nil, SuStr("lParam"), IntVal(int(x.lParam)))
+	ob.Put(nil, StrVal("hdr"), fromNMHdr(&x.hdr))
+	ob.Put(nil, StrVal("iItem"), IntVal(x.iItem))
+	ob.Put(nil, StrVal("iSubItem"), IntVal(x.iSubItem))
+	ob.Put(nil, StrVal("uNewState"), IntVal(x.uNewState))
+	ob.Put(nil, StrVal("uOldState"), IntVal(x.uOldState))
+	ob.Put(nil, StrVal("uChanged"), IntVal(x.uChanged))
+	ob.Put(nil, StrVal("ptAction"), fromPoint(&x.ptAction, nil))
+	ob.Put(nil, StrVal("lParam"), IntVal(x.lParam))
 	return ob
 }
 
@@ -700,14 +667,14 @@ type suNMDAYSTATE struct {
 func (*suNMDAYSTATE) fromStruct(p unsafe.Pointer) Value {
 	x := (*stNMDayState)(p)
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("stStart"), SYSTEMTIMEtoOb(&x.stStart, &SuObject{}))
-	ob.Put(nil, SuStr("cDayState"), IntVal(int(x.cDayState)))
+	ob.Put(nil, StrVal("stStart"), SYSTEMTIMEtoOb(&x.stStart, &SuObject{}))
+	ob.Put(nil, StrVal("cDayState"), IntVal(x.cDayState))
 	return ob
 }
 
 func (*suNMDAYSTATE) updateStruct(ob Value, p unsafe.Pointer) {
 	x := (*stNMDayState)(p)
-	x.stStart = toSystemTime(ob.Get(nil, SuStr("stStart")))
+	x.stStart = toSystemTime(ob.Get(nil, StrVal("stStart")))
 	x.cDayState = getInt32(ob, "cDayState")
 }
 
@@ -732,7 +699,7 @@ func bmfh(_ *Thread, args []Value) Value {
 	binary.LittleEndian.PutUint32(buf[2:], uint32(getInt32(args[0], "bfSize")))
 	// buf[6:10] reserved = 0
 	binary.LittleEndian.PutUint32(buf[10:], uint32(getInt32(args[0], "bfOffBits")))
-	return SuStr(string(buf[:]))
+	return StrVal(string(buf[:]))
 }
 
 // NOTE: 2 byte alignment (no padding) so not compatible as Go struct
@@ -757,7 +724,7 @@ var _ = Global.Builtin("BITMAPINFOHEADER",
 func bmih(_ *Thread, args []Value) Value {
 	bmih := toBitMapInfoHeader(args[0])
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(bmih)), nBitMapInfoHeader)
-	return SuStr(hacks.BStoS(buf))
+	return StrVal(hacks.BStoS(buf))
 }
 
 func toBitMapInfoHeader(hdr Value) *stBitMapInfoHeader {
@@ -781,7 +748,6 @@ func toBitMapInfoHeader(hdr Value) *stBitMapInfoHeader {
 func _() {
 	var x [1]struct{}
 	// generated by Visual C++ x64 (ascii A versions, not wide W versions)
-	_ = x[unsafe.Sizeof(stAccel{})-6]
 	_ = x[unsafe.Sizeof(stBitMap{})-32]
 	_ = x[unsafe.Sizeof(stBitMapInfoHeader{})-40]
 	_ = x[unsafe.Sizeof(stBrowseInfo{})-64]

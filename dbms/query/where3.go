@@ -7,12 +7,15 @@ import (
 	"cmp"
 	"maps"
 	"math"
+	"strings"
 
 	"slices"
 
 	. "github.com/apmckinlay/gsuneido/core"
+	"github.com/apmckinlay/gsuneido/core/trace"
 	"github.com/apmckinlay/gsuneido/db19/index/ixkey"
 	"github.com/apmckinlay/gsuneido/util/assert"
+	"github.com/apmckinlay/gsuneido/util/set"
 )
 
 const unknownFrac = .5
@@ -23,36 +26,66 @@ const unknownFrac = .5
 // Its output is used by Nrows, bestIndex, and finally Get.
 // It sets w.singleton if the where selects a single row.
 func (w *Where) perIndex() []*idxSel {
+	if trace.WhereOpt.On() {
+		trace.WhereOpt.Println(w.tbl.Name(), w.expr.Echo(), "perIndex",
+			"unspanable", w.unspanable, "dataExprCount", w.dataExprCount,
+			"unknownFrac", unknownFrac)
+	}
 	colFracs := w.getColFracs(w.colSpans)
+	w.colFracs = colFracs
+	w.minFrac = 1
 	idxSels := make([]*idxSel, 0, 4)
 	indexes := w.tbl.schemaIndexes()
-	minFrac := 1.0
+	// Build all candidates first so a later singleton avoids prefixFrac probes.
 	for i := range indexes {
 		schix := &indexes[i]
 		isel := w.buildIdxSel(schix.Fields, schix.Mode, w.colSpans)
 		if isel.singleton {
 			w.singleton = true
+			trace.WhereOpt.Println("    singleton", isel)
 			return []*idxSel{isel}
 		}
 		if len(isel.prefixRanges) == 0 {
+			trace.WhereOpt.Println("    index", isel.index, "no usable constraints")
 			continue
 		}
-		// calculate fracs
-		isel.prefixFrac = w.prefixFrac(isel)
-		frac := isel.calcFracs(colFracs, w.colSpans, w.unspanable, w.dataExprCount)
-		if frac < minFrac {
-			minFrac = frac
-		}
-
 		idxSels = append(idxSels, isel)
 	}
 	if len(idxSels) == 0 {
 		// use a dummy idxSel so we can use calcFracs
 		isel := &idxSel{}
 		w.wfrac = isel.calcFracs(colFracs, w.colSpans, w.unspanable, w.dataExprCount)
+		trace.WhereOpt.Println("    no usable index, wfrac", w.wfrac)
 		return nil
 	}
-	w.wfrac = minFrac
+	exprCols := make([][]string, len(w.expr.Exprs))
+	for i, e := range w.expr.Exprs {
+		exprCols[i] = e.Columns() // allocates, so only do it once
+	}
+	minFrac := 1.0
+	wFrac := 1.0
+	for _, isel := range idxSels {
+		isel.prefixFrac = w.prefixFrac(isel)
+		frac := isel.calcFracs(colFracs, w.colSpans, w.unspanable, w.dataExprCount)
+		minFrac = min(minFrac, isel.indexRangeFrac)
+		w.setIndexCoverage(isel, exprCols)
+		if trace.WhereOpt.On() {
+			trace.WhereOpt.Println("    index", isel, "indexRangeFrac", isel.indexRangeFrac,
+				"indexFilterFrac", isel.indexFilterFrac, "hasDataFilter", isel.hasDataFilter,
+				"overallFrac", frac)
+		}
+		// Prefer a probe covering more predicates over guessing their
+		// additional selectivity. Keep all stage fractions for index costing.
+		if !slices.ContainsFunc(idxSels, func(other *idxSel) bool {
+			return other.prefixLen > isel.prefixLen &&
+				set.HasSubset(other.index[:other.prefixLen], isel.index[:isel.prefixLen])
+		}) {
+			wFrac = min(wFrac, frac)
+		}
+	}
+	w.minFrac = minFrac
+	w.wfrac = wFrac
+	trace.WhereOpt.Println("    wfrac", w.wfrac)
 	return idxSels
 }
 
@@ -88,12 +121,21 @@ func (w *Where) colStatsFrac(table, col string, spans []span) (float64, bool) {
 				statsBound(sp.org), statsBound(sp.end))
 		}
 		if !ok {
+			if trace.WhereOpt.On() {
+				trace.WhereOpt.Println("    colStatsFrac", table, col, sp,
+					"no stats, unknownFrac", unknownFrac)
+			}
 			return 0, false
+		}
+		if trace.WhereOpt.On() {
+			trace.WhereOpt.Println("    colStatsFrac", table, col, sp, "=", f)
 		}
 		frac += f
 	}
 	// cap the sum of the spans (each span fraction is already in [0,1])
-	return min(frac, 1.0), true
+	frac = min(frac, 1.0)
+	trace.WhereOpt.Println("    colStatsFrac", table, col, "total", frac)
+	return frac, true
 }
 
 // statsBound adjusts a span bound to the [from, to) semantics
@@ -437,12 +479,26 @@ func (w *Where) prefixFrac(isel *idxSel) float64 {
 		if pr.isPoint() {
 			npoints++
 		} else { // range
-			frac += w.t.RangeFrac(w.tbl.Name(), iIndex, pr.Org, pr.End)
+			f := w.t.RangeFrac(w.tbl.Name(), iIndex, pr.Org, pr.End)
+			if trace.WhereOpt.On() {
+				var bounds strings.Builder
+				showKey(&bounds, isel.encoded, pr.Org)
+				bounds.WriteString("..")
+				showKey(&bounds, isel.encoded, pr.End)
+				trace.WhereOpt.Println("    RangeFrac", w.tbl.Name(), isel.index,
+					bounds.String(), "=", f)
+			}
+			frac += f
 		}
 	}
 	nrows, _ := w.tbl.Nrows()
 	if nrows > 0 {
 		frac += .5 * float64(npoints) / float64(nrows) // ??? estimate 1/2 exist
+		if npoints > 0 && trace.WhereOpt.On() {
+			trace.WhereOpt.Println("    prefix points", w.tbl.Name(), isel.index,
+				"npoints", npoints, "nrows", nrows,
+				"frac (.5 * npoints / nrows)", .5*float64(npoints)/float64(nrows))
+		}
 	}
 	assert.That(!math.IsNaN(frac) && !math.IsInf(frac, 0))
 	if frac > 1 {
@@ -460,10 +516,16 @@ func damp(i int, frac float64) float64 {
 	return frac
 }
 
+// damp2 combines two fraction estimates, counting the overlap between
+// them once by dampening the larger with the smaller.
+func damp2(a, b float64) float64 {
+	return min(a, b) * damp(1, max(a, b))
+}
+
 // calcFracs calculates the selectivity of each stage (index range and filter).
 // The prefix columns are covered by prefixFrac (from the btree probe), so they
 // are excluded here to avoid double counting. This is used for costing in [WhereCost].
-func (isel *idxSel) calcFracs(colFracs []colFrac, colSpans map[string][]span,
+func (is *idxSel) calcFracs(colFracs []colFrac, colSpans map[string][]span,
 	unspanable []string, dataExprCount int) float64 {
 	const (
 		iRange = iota
@@ -476,20 +538,20 @@ func (isel *idxSel) calcFracs(colFracs []colFrac, colSpans map[string][]span,
 	}
 	var fracs []stageFrac
 	// prefixFrac is from the btree probe, more reliable than column stats
-	if isel.prefixLen > 0 {
-		fracs = append(fracs, stageFrac{iRange, isel.prefixFrac})
+	if is.prefixLen > 0 {
+		fracs = append(fracs, stageFrac{iRange, is.prefixFrac})
 	}
 
 	for col := range colSpans {
-		i := slices.Index(isel.index, col)
-		if i >= 0 && i < isel.prefixLen {
+		i := slices.Index(is.index, col)
+		if i >= 0 && i < is.prefixLen {
 			continue // covered by prefixFrac
 		}
 		frac := getColFrac(colFracs, col)
 		stage := dFilter
 		if i >= 0 {
 			stage = iFilter
-			if i >= isel.skipStart && i < isel.skipStart+isel.skipLen {
+			if i >= is.skipStart && i < is.skipStart+is.skipLen {
 				stage = iRange
 			}
 		}
@@ -498,7 +560,7 @@ func (isel *idxSel) calcFracs(colFracs []colFrac, colSpans map[string][]span,
 
 	for _, col := range unspanable {
 		stage := dFilter
-		if slices.Contains(isel.index, col) {
+		if slices.Contains(is.index, col) {
 			stage = iFilter
 		}
 		fracs = append(fracs, stageFrac{stage, unknownFrac})
@@ -516,14 +578,14 @@ func (isel *idxSel) calcFracs(colFracs []colFrac, colSpans map[string][]span,
 	sfs := [2]float64{1, 1}
 	for i, sf := range fracs {
 		if sf.stage == dFilter {
-			isel.hasDataFilter = true
+			is.hasDataFilter = true
 		} else {
 			sfs[sf.stage] *= damp(i, sf.frac)
 		}
 	}
 	// assign to isel
-	isel.indexRangeFrac = sfs[iRange]
-	isel.indexFilterFrac = sfs[iFilter]
+	is.indexRangeFrac = sfs[iRange]
+	is.indexFilterFrac = sfs[iFilter]
 
 	// overall frac
 	// sort by just frac (most selective first)

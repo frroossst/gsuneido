@@ -30,12 +30,31 @@ func heapDb() heapdb {
 	return heapdb{stor: stor, Database: db}
 }
 
+// syncHeapDb is like heapDb but uses a synchronous checker so that index
+// merges happen deterministically. The concurrent merger's batching varies
+// with timing, which changes btree node layouts and therefore index range
+// cost estimates (see RangeFrac). Callers that assert on a specific plan
+// should use this to keep costs reproducible.
+// Use with CommitMerge.
+func syncHeapDb() heapdb {
+	stor := stor.HeapStor(8192)
+	db := db19.CreateDb(stor)
+	db.CheckerSync()
+	db19.MakeSuTran = func(ut *db19.UpdateTran) *SuTran {
+		return NewSuTran(nil, true)
+	}
+	MakeSuTran = func(qt QueryTran) *SuTran {
+		return nil
+	}
+	return heapdb{stor: stor, Database: db}
+}
+
 func (hdb heapdb) adm(admin string) {
-	DoAdmin(hdb.Database, admin, nil)
+	DoAdminTest(hdb.Database, admin)
 }
 
 func (hdb heapdb) act(act string) {
-	ut := hdb.NewUpdateTran()
+	ut := hdb.NewUpdateTran(AllPerms)
 	defer ut.Commit()
 	DoAction(nil, ut, act)
 }
@@ -130,7 +149,9 @@ func ck(err error) {
 //-------------------------------------------------------------------
 
 // sizeTran wraps an actual transaction and overrides Nrows and Size
-// since testDb does not have enough data to test query optimization
+// since testDb does not have enough data to test query optimization.
+// Both GetInfo and GetAllInfo must report the same values, otherwise
+// a keyed lookup would disagree with a scan of the same table.
 type sizeTran struct {
 	QueryTran
 }
@@ -140,11 +161,23 @@ func (t sizeTran) GetInfo(table string) *meta.Info {
 	if info == nil {
 		return nil
 	}
+	return sizeInfo(info)
+}
+
+func (t sizeTran) GetAllInfo() []*meta.Info {
+	infos := t.QueryTran.GetAllInfo()
+	for i, info := range infos {
+		infos[i] = sizeInfo(info)
+	}
+	return infos
+}
+
+func sizeInfo(info *meta.Info) *meta.Info {
 	ti := *info // copy
 	ti.Nrows = 1000
-	if table == "trans" || table == "hist" || table == "hist2" {
+	if ti.Table == "trans" || ti.Table == "hist" || ti.Table == "hist2" {
 		ti.Nrows = 10_000
 	}
-	ti.Size = int64(ti.Nrows) * 100
+	ti.Size = ti.Nrows * 100
 	return &ti
 }

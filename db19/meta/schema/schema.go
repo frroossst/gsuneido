@@ -5,6 +5,7 @@
 package schema
 
 import (
+	"strconv"
 	"strings"
 
 	"slices"
@@ -17,12 +18,16 @@ import (
 	"github.com/apmckinlay/gsuneido/util/str"
 )
 
+const maxColumns = 2000
+const maxIndexes = 100
+
 type Schema struct {
 	Table string
 	// Columns are the physical fields in the records, in order
 	Columns []string
 	// Derived are the rules (capitalized) and _lower!
 	Derived []string
+	// Indexes[0] is the physical order (as of the last compact)
 	Indexes []Index
 }
 
@@ -61,23 +66,22 @@ const (
 )
 
 func (sc *Schema) String() string {
-	return sc.string(false, true, false, 0)
+	return sc.string(false, true, false)
 }
 
 // String2 includes fkToHere information.
 // It is used by Database.Schema(table)
 func (sc *Schema) String2() string {
-	return sc.string(true, true, true, 0)
+	return sc.string(true, true, true)
 }
 
 // DumpString does not include fkToHere or deleted columns.
-// It outputs the index at firstIdx first.
 // This is used by dump so the load can assume the data is sorted by index 0.
-func (sc *Schema) DumpString(firstIdx int) string {
-	return sc.string(false, false, true, firstIdx)
+func (sc *Schema) DumpString() string {
+	return sc.string(false, false, true)
 }
 
-func (sc *Schema) string(fktohere, delcols, emptycols bool, firstIdx int) string {
+func (sc *Schema) string(fktohere, delcols, emptycols bool) string {
 	var sb strings.Builder
 	sb.WriteString(sc.Table)
 	sb.WriteString(" ")
@@ -96,13 +100,7 @@ func (sc *Schema) string(fktohere, delcols, emptycols bool, firstIdx int) string
 		sb.WriteString(") ")
 	}
 	sep := ""
-	for n := range len(sc.Indexes) {
-		i := n
-		if n == 0 {
-			i = firstIdx
-		} else if n <= firstIdx {
-			i = n - 1
-		}
+	for i := range sc.Indexes {
 		sb.WriteString(sep)
 		sb.WriteString(sc.Indexes[i].string(fktohere))
 		sep = " "
@@ -142,6 +140,10 @@ func (ix *Index) string(fktohere bool) string {
 	return s
 }
 
+func (ix *Index) ColStr() string {
+	return strings.Join(ix.Columns, ",")
+}
+
 // FindIndex returns a pointer to the Index with the given columns
 // or else nil if not found
 func (sc *Schema) FindIndex(cols []string) *Index {
@@ -175,6 +177,9 @@ func (ix *Index) Equal(iy *Index) bool {
 }
 
 func (sc *Schema) Check() {
+	if len(sc.Indexes) > maxIndexes {
+		panic("too many indexes in " + sc.Table + " (limit " + strconv.Itoa(maxIndexes) + ")")
+	}
 	sc.checkColumns()
 	sc.checkDerived()
 	sc.checkForKey()
@@ -183,15 +188,22 @@ func (sc *Schema) Check() {
 
 func (sc *Schema) checkColumns() {
 	n := len(sc.Columns)
+	// delete ("-") columns are placeholders and don't count toward the limit
+	ncols := 0
 	for i := range n {
 		assert.That(sc.Columns[i] != "")
 		if sc.Columns[i] != "-" {
+			ncols++
 			for j := i + 1; j < n; j++ {
 				if sc.Columns[i] == sc.Columns[j] {
 					panic("duplicate column in " + sc.Table)
 				}
 			}
 		}
+	}
+	if ncols > maxColumns {
+		panic("too many columns in " + sc.Table +
+			" (limit " + strconv.Itoa(maxColumns) + ")")
 	}
 }
 
@@ -201,10 +213,14 @@ func (sc *Schema) checkDerived() {
 	}
 	for _, col := range sc.Derived {
 		assert.That(ascii.IsUpper(col[0]) || strings.HasSuffix(col, "_lower!"))
-		if strings.HasSuffix(col, "_lower!") &&
-			!slices.Contains(sc.Columns, strings.TrimSuffix(col, "_lower!")) {
-			panic("_lower! nonexistent column: " +
-				strings.TrimSuffix(col, "_lower!"))
+		if strings.HasSuffix(col, "_lower!") {
+			if !slices.Contains(sc.Columns, strings.TrimSuffix(col, "_lower!")) {
+				panic("_lower! nonexistent column: " +
+					strings.TrimSuffix(col, "_lower!"))
+			}
+		} else if slices.Contains(sc.Columns, string(ascii.ToLower(col[0]))+col[1:]) {
+			// derived columns are accessed without the capitalization
+			panic("duplicate column in " + sc.Table)
 		}
 	}
 }
@@ -231,18 +247,30 @@ func CheckIndexes(table string, cols []string, idxs []Index) {
 					col + " in " + table)
 			}
 		}
-		if ix.Mode == 'u' {
-			for j := range idxs {
-				key := &idxs[j]
-				if key.Mode == 'k' && containsKey(ix.Columns, key.Columns) {
-					panic("unique index contains key: " +
-						str.Join("(,)", ix.Columns) + " in " + table)
-				}
-			}
-		}
 		for j := range i {
 			if slices.Equal(ix.Columns, idxs[j].Columns) {
 				panic("duplicate index: " +
+					str.Join("(,)", ix.Columns) + " in " + table)
+			}
+		}
+	}
+}
+
+// CheckUniqueIndexes rejects unique indexes in newIdxs that contain a key
+// in allIdxs, since the key already enforces uniqueness.
+// This is a schema creation rule, so it is not applied when checking
+// an existing database, which may already contain such indexes.
+// For a whole new schema, pass the same slice for both.
+func CheckUniqueIndexes(table string, newIdxs, allIdxs []Index) {
+	for i := range newIdxs {
+		ix := &newIdxs[i]
+		if ix.Mode != 'u' {
+			continue
+		}
+		for j := range allIdxs {
+			key := &allIdxs[j]
+			if key.Mode == 'k' && containsKey(ix.Columns, key.Columns) {
+				panic("unique index contains key: " +
 					str.Join("(,)", ix.Columns) + " in " + table)
 			}
 		}

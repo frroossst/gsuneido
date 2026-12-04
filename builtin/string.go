@@ -26,12 +26,13 @@ import (
 	"golang.org/x/text/encoding/charmap"
 )
 
-// sameStr avoids allocation from converting SuStr to value
+// sameStr returns x when its string contents equal s,
+// avoiding an allocation when the result is unchanged.
 func sameStr(x Value, s string) Value {
-	if ss, ok := x.(SuStr); ok && hacks.SameString(s, string(ss)) {
+	if t, ok := x.ToStr(); ok && s == t {
 		return x
 	}
-	return SuStr(s)
+	return StrVal(s)
 }
 
 var _ = exportMethods(&StringMethods, "string")
@@ -73,7 +74,7 @@ func string_Asc(this Value) Value {
 	if s == "" {
 		return Zero
 	}
-	return SuInt(int(s[0]))
+	return SuInt16(int(s[0]))
 }
 
 var _ = method(string_Count, "(string :string) :number")
@@ -91,7 +92,7 @@ func string_Detab(this Value) Value {
 var _ = method(string_Entab, "() :string")
 
 func string_Entab(this Value) Value {
-	return SuStr(tabs.Entab(ToStr(this)))
+	return StrVal(tabs.Entab(ToStr(this)))
 }
 
 var _ = method(string_Eval, "() :unknown")
@@ -141,7 +142,7 @@ func string_Extract(th *Thread, this Value, args []Value) Value {
 	if pos == -1 {
 		return EmptyStr
 	}
-	return SuStr(s[pos:end])
+	return StrVal(s[pos:end])
 }
 
 var _ = method(string_Find, "(string :string, pos=0) :number")
@@ -214,7 +215,7 @@ func string_FromUtf8(this Value) Value {
 	if err != nil {
 		panic("string.FromUtf8 " + err.Error())
 	}
-	return SuStr(s)
+	return StrVal(s)
 }
 
 var _ = method(string_HasQ, "(string :string) :boolean")
@@ -260,13 +261,13 @@ func string_MapN(th *Thread, this Value, args []Value) Value {
 	sb.Grow(len(s)) // ???
 	for i := 0; i < len(s); i += n {
 		end := min(i+n, len(s))
-		val := th.Call(block, SuStr1(s[i:end]))
+		val := th.Call(block, StrVal(s[i:end]))
 		if val != nil {
 			sb.WriteString(AsStr(val))
 			CheckStringSize("MapN", sb.Len())
 		}
 	}
-	return SuStr(sb.String())
+	return StrVal(sb.String())
 }
 
 var _ = method(string_Match, "(pattern, pos=false, prev :boolean =false) :false|object")
@@ -295,7 +296,7 @@ func string_Match(th *Thread, this Value, args []Value) Value {
 	for i := 0; i < len(cap); i += 2 {
 		org, end := int(cap[i]), int(cap[i+1])
 		if org >= 0 {
-			ob.Set(SuInt(i/2), SuObjectOf(IntVal(org), IntVal(end-org)))
+			ob.Set(SuInt16(i/2), SuObjectOf(IntVal(org), IntVal(end-org)))
 		}
 	}
 	return ob
@@ -320,7 +321,7 @@ func string_NthLine(this, arg Value) Value {
 	for j > i && s[j-1] == '\r' {
 		j--
 	}
-	return SuStr(s[i:j])
+	return StrVal(s[i:j])
 }
 
 var _ = method(string_NumberQ, "() :boolean")
@@ -369,7 +370,7 @@ func string_Repeat(this, arg Value) Value {
 	s := ToStr(this)
 	n := max(0, ToInt(arg))
 	CheckStringSize("Repeat", len(s)*n)
-	return SuStr(strings.Repeat(s, n))
+	return StrVal(strings.Repeat(s, n))
 }
 
 var _ = method(string_Replace, "(pattern, block = '', count = false) :string")
@@ -393,7 +394,7 @@ func string_Reverse(this Value) Value {
 		lo++
 		hi--
 	}
-	return SuStr(hacks.BStoS(s))
+	return StrVal(hacks.BStoS(s))
 }
 
 var _ = method(string_Size, "() :number")
@@ -413,7 +414,7 @@ func string_Split(this, arg Value) Value {
 		// split bytes
 		v := make([]Value, len(s))
 		for i := range len(s) {
-			v[i] = SuStr1s[s[i]]
+			v[i] = StrVal1(s[i])
 		}
 		return SuObjectOf(v...)
 	}
@@ -423,7 +424,7 @@ func string_Split(this, arg Value) Value {
 	}
 	vals := make([]Value, len(strs))
 	for i, str := range strs {
-		vals[i] = SuStr(str)
+		vals[i] = StrVal(str)
 	}
 	return NewSuObject(vals)
 }
@@ -438,7 +439,7 @@ var _ = method(string_ToHex, "() :string")
 
 func string_ToHex(this Value) Value {
 	s := ToStr(this)
-	return SuStr(hex.EncodeToString(hacks.Stobs(s)))
+	return StrVal(hex.EncodeToString(hacks.Stobs(s)))
 }
 
 var _ = method(string_FromHex, "() :string")
@@ -449,7 +450,7 @@ func string_FromHex(this Value) Value {
 	if err != nil {
 		panic("string.FromHex invalid hex string")
 	}
-	return SuStr(hacks.BStoS(b))
+	return StrVal(hacks.BStoS(b))
 }
 
 var _ = method(string_ToUtf8, "() :string")
@@ -461,7 +462,7 @@ func string_ToUtf8(this Value) Value {
 	if err != nil {
 		panic("string.ToUtf8 " + err.Error())
 	}
-	return SuStr(utf8)
+	return StrVal(utf8)
 }
 
 var _ = method(string_Tr, "(from :string, to :string ='') :string")
@@ -483,7 +484,7 @@ func string_Unescape(this Value) Value {
 		c, i = str.Doesc(s, i)
 		sb.WriteByte(c)
 	}
-	return SuStr(sb.String())
+	return StrVal(sb.String())
 }
 
 var _ = method(string_Upper, "() :string")
@@ -507,7 +508,7 @@ func string_UpperQ(this Value) Value {
 }
 
 func replace(th *Thread, s string, patarg Value, reparg Value, count int) string {
-	if count <= 0 || (patarg == EmptyStr && reparg == EmptyStr) {
+	if count <= 0 || (IsEmptyStr(patarg) && IsEmptyStr(reparg)) {
 		return s
 	}
 	pat := th.Regex(patarg)
@@ -538,7 +539,7 @@ func replace(th *Thread, s string, patarg Value, reparg Value, count int) string
 			r = regex.Replacement(s, rep, cap)
 		} else {
 			r = s[pos:end]
-			v := th.Call(reparg, SuStr1(r))
+			v := th.Call(reparg, StrVal(r))
 			if v != nil {
 				r = AsStr(v)
 			}

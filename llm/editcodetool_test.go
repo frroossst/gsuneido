@@ -78,18 +78,17 @@ func TestEditCodeTool(t *testing.T) {
 	db.CheckerSync()
 	db19.StartConcur(db, 50*time.Millisecond)
 	dbmsLocal := dbms.NewDbmsLocal(db)
-	core.GetDbms = func() core.IDbms { return dbmsLocal }
 
-	dbmsLocal.Admin("create stdlib (name, text, lib_before_text, lib_modified, group, num, parent) key(num) key(name, group)", nil)
+	dbmsLocal.AdminTest("create stdlib (name, text, lib_before_text, lib_modified, group, num, parent) key(num) key(name, group)")
 
-	th := core.NewThread(core.MainThread)
-	tran := dbmsLocal.Transaction(true)
+	th := core.NewThread(dbmsLocal, nil)
+	tran := dbmsLocal.Transaction(true, core.AllPerms)
 	n := tran.Action(th, "insert { name: 'Foo', text: 'function()\n\t{\n\treturn 1\n\t}', lib_before_text: '', lib_modified: #20200101, group: -1, num: 1, parent: 0 } into stdlib")
 	assert.This(n).Is(1)
 	tran.Complete()
 	th.Close()
 
-	ctx := context.WithValue(context.Background(), approvalFnKey{}, func(before, after string) (bool, error) {
+	ctx := context.WithValue(testToolContext(dbmsLocal), approvalFnKey{}, func(before, after string) (bool, error) {
 		return true, nil
 	})
 
@@ -114,12 +113,12 @@ func TestEditCodeTool(t *testing.T) {
 	assert.This(res.Library).Is("stdlib")
 	assert.This(res.Name).Is("Foo")
 
-	th2 := core.NewThread(core.MainThread)
-	tran2 := dbmsLocal.Transaction(false)
+	th2 := core.NewThread(dbmsLocal, nil)
+	tran2 := dbmsLocal.Transaction(false, core.AllPerms)
 	q2 := tran2.Query("stdlib where group = -1 and name = 'Foo'", nil)
 	hdr2 := q2.Header()
-	row2, _ := q2.Get(th2, core.Next)
-	assert.That(row2 != nil)
+	row2, _, _ := q2.Get(th2, core.Next)
+	assert.That(!row2.Eof())
 	st2 := core.NewSuTran(tran2, false)
 	assert.This(core.ToStr(row2.GetVal(hdr2, "text", th2, st2))).Is(newText)
 	assert.This(core.ToStr(row2.GetVal(hdr2, "lib_before_text", th2, st2))).Is(oldText)
@@ -140,12 +139,12 @@ func TestEditCodeTool(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	th3 := core.NewThread(core.MainThread)
-	tran3 := dbmsLocal.Transaction(false)
+	th3 := core.NewThread(dbmsLocal, nil)
+	tran3 := dbmsLocal.Transaction(false, core.AllPerms)
 	q3 := tran3.Query("stdlib where group = -1 and name = 'Foo'", nil)
 	hdr3 := q3.Header()
-	row3, _ := q3.Get(th3, core.Next)
-	assert.That(row3 != nil)
+	row3, _, _ := q3.Get(th3, core.Next)
+	assert.That(!row3.Eof())
 	st3 := core.NewSuTran(tran3, false)
 	assert.This(core.ToStr(row3.GetVal(hdr3, "text", th3, st3))).Is(nextText)
 	assert.This(core.ToStr(row3.GetVal(hdr3, "lib_before_text", th3, st3))).Is(oldText)

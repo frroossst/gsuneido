@@ -6,9 +6,18 @@
 package dbms
 
 import (
+	"crypto/tls"
+	"net"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	. "github.com/apmckinlay/gsuneido/core"
+	"github.com/apmckinlay/gsuneido/db19"
+	"github.com/apmckinlay/gsuneido/db19/stor"
+	"github.com/apmckinlay/gsuneido/dbms/mux"
+	"github.com/apmckinlay/gsuneido/options"
 	"github.com/apmckinlay/gsuneido/util/assert"
 )
 
@@ -80,4 +89,113 @@ func TestLogWithLimitEmpty(t *testing.T) {
 	result = sc.limitLog("hello")
 	assert.This(result).Is("hello")
 	assert.This(sc.logSize.Load()).Is(int32(7)) // 1 + (5 + 1) = 7
+}
+
+func TestRowToRecordSingleList(t *testing.T) {
+	hdr := SimpleHeader([]string{"a", "-", "b"})
+	rec := new(RecordBuilder).Add(One).Add(SuStr("gone")).Add(MinusOne).Build()
+	row := NewRow(rec)
+
+	r, fields := rowToRecord(row, hdr)
+	// single-list headers preserve the original layout, including "-"
+	assert.T(t).That(slices.Equal(fields, []string{"a", "-", "b"}))
+	assert.T(t).That(slices.Equal(hdr.GetFields(), fields))
+	assert.T(t).This(r.GetRaw(0)).Is(Pack(One))
+	assert.T(t).This(r.GetRaw(2)).Is(Pack(MinusOne))
+}
+
+func TestRowToRecordMultiList(t *testing.T) {
+	hdr := NewHeader([][]string{{"a", "-"}, {"-", "b"}}, []string{"a", "b"})
+	rec1 := new(RecordBuilder).Add(One).Add(SuStr("gone1")).Build()
+	rec2 := new(RecordBuilder).Add(SuStr("gone2")).Add(MinusOne).Build()
+	row := JoinRows(NewRow(rec1), NewRow(rec2))
+
+	r, fields := rowToRecord(row, hdr)
+	// Preserve the first list's deleted slots for Record.Update serialization.
+	assert.T(t).That(slices.Equal(fields, []string{"a", "-", "b"}))
+	assert.T(t).That(slices.Equal(hdr.GetFields(), fields))
+	assert.T(t).This(r.Count()).Is(3)
+	assert.T(t).This(r.GetRaw(0)).Is(Pack(One))
+	assert.T(t).This(r.GetRaw(1)).Is("")
+	assert.T(t).This(r.GetRaw(2)).Is(Pack(MinusOne))
+}
+
+func TestRowToRecordExtendedUpdate(t *testing.T) {
+	base := []string{"id", "-", "type"}
+	hdr := NewHeader([][]string{base, {"status"}}, []string{"id", "type", "status"})
+	row := NewRow(new(RecordBuilder).Add(One).Build()).
+		With(new(RecordBuilder).Add(One).Build())
+	rec, fields := rowToRecord(row, hdr)
+	clientHdr := SimpleHeader(fields)
+	r := SuRecordFromRow(NewRow(rec), clientHdr, "", nil, 0)
+	r.Put(nil, SuStr("type"), SuStr("Change"))
+	updated := r.ToRecord(nil, clientHdr)
+	assert.T(t).This(updated.GetRaw(1)).Is("")
+	assert.T(t).This(updated.GetRaw(2)).Is(Pack(SuStr("Change")))
+	assert.T(t).This(updated.GetRaw(3)).Is(Pack(One))
+}
+
+func TestNewServerConnUnauthorized(t *testing.T) {
+	assert := assert.T(t)
+
+	options.BuiltDate = "Dec 29 2020 12:34"
+	db := db19.CreateDb(stor.HeapStor(8192))
+	dbmsLocal := NewDbmsLocal(db)
+	p1, p2 := net.Pipe()
+	workers = mux.NewWorkers(doRequest)
+	go newServerConn(dbmsLocal, p1, serverTLSConfig())
+	errmsg := checkHello(p2)
+	assert.This(errmsg).Is("")
+	p2.Write(hello())
+	tlsConn := tls.Client(p2, clientTLSConfig())
+	if err := tlsConn.Handshake(); err != nil {
+		panic(err)
+	}
+	c := NewDbmsClient(tlsConn)
+	ses := c.NewSession()
+
+	// Without Auth, the connection is unauthorized and Get should be rejected
+	assert.This(func() {
+		args := SuObjectOf(SuStr("tables sort table"))
+		ses.Get(nil, args, Next)
+	}).Panics("not authorized")
+
+	time.Sleep(25 * time.Millisecond)
+}
+
+func TestUnauthCmds(t *testing.T) {
+	assert := assert.T(t)
+
+	sc := &serverConn{dbms: &DbmsUnauth{}}
+	ss := &serverSession{sc: sc, thread: &Thread{}}
+
+	// Commands that route through ss.sc.dbms should panic with "not authorized"
+	ss.SetBuf([]byte{0}) // empty string (varint size 0)
+	assert.This(func() { cmdAdmin(ss) }).Panics(notauth)
+
+	ss.SetBuf([]byte{0}) // bool false
+	assert.This(func() { cmdCheck(ss) }).Panics(notauth)
+
+	ss.SetBuf([]byte{0}) // empty string (varint size 0)
+	assert.This(func() { cmdCursor(ss) }).Panics(notauth)
+
+	assert.This(func() { cmdFinal(ss) }).Panics(notauth)
+
+	assert.This(func() { cmdInfo(ss) }).Panics(notauth)
+
+	ss.SetBuf([]byte{0}) // empty string
+	assert.This(func() { cmdKill(ss) }).Panics(notauth)
+
+	// Encode a non-empty string for Log (varint 1 + "x" = 0x02 0x78)
+	ss.SetBuf([]byte{0x02, 'x'})
+	assert.This(func() { cmdLog(ss) }).Panics(notauth)
+
+	assert.This(func() { cmdSize(ss) }).Panics(notauth)
+
+	assert.This(func() { cmdTimestamp(ss) }).Panics(notauth)
+
+	ss.SetBuf([]byte{0}) // bool false
+	assert.This(func() { cmdTransaction(ss) }).Panics(notauth)
+
+	assert.This(func() { cmdTransactions(ss) }).Panics(notauth)
 }

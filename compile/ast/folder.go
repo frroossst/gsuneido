@@ -10,7 +10,6 @@ import (
 	. "github.com/apmckinlay/gsuneido/core"
 	"github.com/apmckinlay/gsuneido/core/types"
 	"github.com/apmckinlay/gsuneido/util/assert"
-	"github.com/apmckinlay/gsuneido/util/dnum"
 	"github.com/apmckinlay/gsuneido/util/set"
 	"github.com/apmckinlay/gsuneido/util/slc"
 )
@@ -28,7 +27,7 @@ func (Folder) constant(val Value) Expr {
 	return &Constant{Val: val}
 }
 
-func (Folder) Symbol(s SuStr) Expr {
+func (Folder) Symbol(s Value) Expr {
 	return &Constant{Val: s}
 }
 
@@ -159,7 +158,7 @@ func (f Folder) foldIn(in *In) Expr {
 	return f.constant(False)
 }
 
-var allones Value = SuDnum{Dnum: dnum.FromInt(0xffffffff)}
+var allones Value = IntVal(-1)
 
 func (f Folder) Nary(token tok.Token, exprs []Expr) Expr {
 	return f.foldNary(&Nary{Tok: token, Exprs: exprs})
@@ -406,8 +405,8 @@ func idIs(e Expr) (*Ident, Expr) {
 
 func (f Folder) foldMul(exprs []Expr) []Expr {
 	// extract and combine constants
-	mul := One
-	div := One
+	mul := Value(One)
+	div := Value(One)
 	dst := 0
 	for _, e := range exprs {
 		if ud := unaryDivConst(e); ud != nil {
@@ -477,7 +476,7 @@ func foldCat(exprs []Expr) []Expr {
 			dst++
 		} else {
 			copy := *exprs[first].(*Constant)
-			copy.Val = SuStr(AsStr(copy.Val) + AsStr(c.Val))
+			copy.Val = StrCat(AsStr(copy.Val), AsStr(c.Val))
 			exprs[first] = &copy
 		}
 	}
@@ -496,10 +495,10 @@ func (Folder) foldCall(c *Call) Expr {
 	case *Mem:
 		if e, ok := fn.E.(*Ident); ok && e.Name == "Date" {
 			if c, ok := fn.M.(*Constant); ok {
-				switch c.Val {
-				case SuStr("Begin"):
+				switch StrOrEmpty(c.Val) {
+				case "Begin":
 					return &dateBegin
-				case SuStr("End"):
+				case "End":
 					return &dateEnd
 				}
 			}

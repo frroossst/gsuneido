@@ -21,11 +21,10 @@ func TestCreateCodeTool(t *testing.T) {
 	db.CheckerSync()
 	db19.StartConcur(db, 50*time.Millisecond)
 	dbmsLocal := dbms.NewDbmsLocal(db)
-	core.GetDbms = func() core.IDbms { return dbmsLocal }
 
-	dbmsLocal.Admin("create stdlib (name, text, lib_before_text, lib_modified, group, num, parent) key(num) key(name, group)", nil)
+	dbmsLocal.AdminTest("create stdlib (name, text, lib_before_text, lib_modified, group, num, parent) key(num) key(name, group)")
 
-	ctx := context.WithValue(context.Background(), approvalFnKey{}, func(before, after string) (bool, error) {
+	ctx := context.WithValue(testToolContext(dbmsLocal), approvalFnKey{}, func(before, after string) (bool, error) {
 		return true, nil
 	})
 
@@ -52,12 +51,12 @@ func TestCreateCodeTool(t *testing.T) {
 	assert.This(res.Name).Is("Foo")
 
 	// Verify create via direct query: num, parent, text, lib_modified
-	th0 := core.NewThread(core.MainThread)
-	tran0 := dbmsLocal.Transaction(false)
+	th0 := core.NewThread(dbmsLocal, nil)
+	tran0 := dbmsLocal.Transaction(false, core.AllPerms)
 	q0 := tran0.Query("stdlib where group = -1 and name = 'Foo'", nil)
 	hdr0 := q0.Header()
-	row0, _ := q0.Get(th0, core.Next)
-	assert.That(row0 != nil)
+	row0, _, _ := q0.Get(th0, core.Next)
+	assert.That(!row0.Eof())
 	st0 := core.NewSuTran(tran0, false)
 	assert.This(core.ToStr(row0.GetVal(hdr0, "text", th0, st0))).Is("function() { return 1 }")
 	n, _ := row0.GetVal(hdr0, "parent", th0, st0).IfInt()
@@ -68,7 +67,7 @@ func TestCreateCodeTool(t *testing.T) {
 	th0.Close()
 
 	// Verify create via codeTool
-	cr, err := readCodeTool("stdlib", "Foo", 1, codeLineLimit, true)
+	cr, err := readCodeTool(ctx, "stdlib", "Foo", 1, codeLineLimit, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,30 +85,30 @@ func TestCreateCodeTool(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	th3 := core.NewThread(core.MainThread)
-	tran3 := dbmsLocal.Transaction(false)
+	th3 := core.NewThread(dbmsLocal, nil)
+	tran3 := dbmsLocal.Transaction(false, core.AllPerms)
 	st3 := core.NewSuTran(tran3, false)
 
 	qf1 := tran3.Query("stdlib where group = 0 and name = 'A'", nil)
 	hf1 := qf1.Header()
-	rf1, _ := qf1.Get(th3, core.Next)
-	assert.That(rf1 != nil)
+	rf1, _, _ := qf1.Get(th3, core.Next)
+	assert.That(!rf1.Eof())
 	f1num, _ := rf1.GetVal(hf1, "num", th3, st3).ToInt()
 	assert.This(core.ToStr(rf1.GetVal(hf1, "text", th3, st3))).Is("")
 	assert.This(rf1.GetVal(hf1, "group", th3, st3)).Is(core.IntVal(0))
 
 	qf2 := tran3.Query("stdlib where group = "+core.IntVal(f1num).String()+" and name = 'B'", nil)
 	hf2 := qf2.Header()
-	rf2, _ := qf2.Get(th3, core.Next)
-	assert.That(rf2 != nil)
+	rf2, _, _ := qf2.Get(th3, core.Next)
+	assert.That(!rf2.Eof())
 	f2num, _ := rf2.GetVal(hf2, "num", th3, st3).ToInt()
 	assert.This(core.ToStr(rf2.GetVal(hf2, "text", th3, st3))).Is("")
 	assert.This(rf2.GetVal(hf2, "group", th3, st3)).Is(core.IntVal(f1num))
 
 	qb := tran3.Query("stdlib where group = -1 and name = 'Bar'", nil)
 	hb := qb.Header()
-	rb, _ := qb.Get(th3, core.Next)
-	assert.That(rb != nil)
+	rb, _, _ := qb.Get(th3, core.Next)
+	assert.That(!rb.Eof())
 	bparent, _ := rb.GetVal(hb, "parent", th3, st3).ToInt()
 	assert.This(bparent).Is(f2num)
 
@@ -123,18 +122,17 @@ func TestCreateCodeTool_RestoreSoftDeleted(t *testing.T) {
 	db.CheckerSync()
 	db19.StartConcur(db, 50*time.Millisecond)
 	dbmsLocal := dbms.NewDbmsLocal(db)
-	core.GetDbms = func() core.IDbms { return dbmsLocal }
 
-	dbmsLocal.Admin("create stdlib (name, text, path, lib_before_text, lib_before_path, lib_modified, lib_committed, group, num, parent) key(num) key(name, group)", nil)
+	dbmsLocal.AdminTest("create stdlib (name, text, path, lib_before_text, lib_before_path, lib_modified, lib_committed, group, num, parent) key(num) key(name, group)")
 
-	th := core.NewThread(core.MainThread)
-	tran := dbmsLocal.Transaction(true)
+	th := core.NewThread(dbmsLocal, nil)
+	tran := dbmsLocal.Transaction(true, core.AllPerms)
 	n := tran.Action(th, "insert { name: 'Foo', text: 'function(){}', path: 'A/B', lib_before_text: '', lib_before_path: '', lib_modified: #20200101, lib_committed: #20240203, group: -1, num: 42, parent: 7 } into stdlib")
 	assert.This(n).Is(1)
 	tran.Complete()
 	th.Close()
 
-	ctx := context.WithValue(context.Background(), approvalFnKey{}, func(before, after string) (bool, error) {
+	ctx := context.WithValue(testToolContext(dbmsLocal), approvalFnKey{}, func(before, after string) (bool, error) {
 		return true, nil
 	})
 
@@ -145,11 +143,11 @@ func TestCreateCodeTool_RestoreSoftDeleted(t *testing.T) {
 	}
 
 	// Verify it's soft-deleted (group = -2)
-	th2 := core.NewThread(core.MainThread)
-	tran2 := dbmsLocal.Transaction(false)
+	th2 := core.NewThread(dbmsLocal, nil)
+	tran2 := dbmsLocal.Transaction(false, core.AllPerms)
 	q := tran2.Query("stdlib where group = -2 and name = 'Foo'", nil)
-	row, _ := q.Get(th2, core.Next)
-	assert.That(row != nil)
+	row, _, _ := q.Get(th2, core.Next)
+	assert.That(!row.Eof())
 	tran2.Complete()
 	th2.Close()
 
@@ -162,13 +160,13 @@ func TestCreateCodeTool_RestoreSoftDeleted(t *testing.T) {
 	assert.This(res.Name).Is("Foo")
 
 	// Verify restoration: fields preserved, only text/lib_modified updated
-	th3 := core.NewThread(core.MainThread)
+	th3 := core.NewThread(dbmsLocal, nil)
 	defer th3.Close()
-	tran3 := dbmsLocal.Transaction(false)
+	tran3 := dbmsLocal.Transaction(false, core.AllPerms)
 	q2 := tran3.Query("stdlib where group = -1 and name = 'Foo'", nil)
 	hdr := q2.Header()
-	row2, _ := q2.Get(th3, core.Next)
-	assert.That(row2 != nil)
+	row2, _, _ := q2.Get(th3, core.Next)
+	assert.That(!row2.Eof())
 
 	st := core.NewSuTran(tran3, false)
 	assert.This(core.ToStr(row2.GetVal(hdr, "text", th3, st))).Is("function() { return 1 }")
@@ -190,8 +188,8 @@ func TestCreateCodeTool_RestoreSoftDeleted(t *testing.T) {
 
 	// Verify no duplicate (soft-deleted record should be gone)
 	q3 := tran3.Query("stdlib where group = -2 and name = 'Foo'", nil)
-	row3, _ := q3.Get(th3, core.Next)
-	assert.That(row3 == nil)
+	row3, _, _ := q3.Get(th3, core.Next)
+	assert.That(row3.Eof())
 
 	tran3.Complete()
 }

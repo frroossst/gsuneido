@@ -31,14 +31,12 @@ type Project struct {
 	prevRow Row
 	curRow  Row
 	projectApproach
-	state         iface.State
-	unique        bool
-	indexed       bool
-	warned        bool
-	derivedWarned bool
-	prevDir       Dir
-	derived       int
-	th            *Thread
+	state   iface.State
+	unique  bool
+	indexed bool
+	warned  bool
+	prevDir Dir
+	th      *Thread
 }
 
 type mapType = shmap.Map[rowHash, struct{}, shmap.Funcs[rowHash]]
@@ -127,7 +125,6 @@ func newProject2(src Query, cols []string, includeDeps bool) *Project {
 	p.setNrows(p.getNrows())
 	p.rowSiz.Set(src.rowSize())
 	p.fast1.Set(src.fastSingle())
-	p.singleTbl.Set(src.SingleTable())
 	return p
 }
 
@@ -240,8 +237,6 @@ func projectIndexes(idxs [][]string, cols []string) [][]string {
 	}
 	return idxs2
 }
-
-const projGrpDiv = 4 // ???
 
 func (p *Project) getNrows() (int, int) {
 	nr, pop := p.source.Nrows()
@@ -448,12 +443,6 @@ func (p *Project) Updateable() string {
 
 // optimize ---------------------------------------------------------
 
-// mapThreshold and mapWarn are used by Project and Summarize
-const (
-	mapThreshold = 10000 // used by optimize
-	mapWarn      = 20000
-)
-
 func (p *Project) optimize(mode Mode, req Require) (Cost, Cost, any) {
 	if p.unique {
 		// no dedup needed — pass req through unchanged
@@ -462,6 +451,10 @@ func (p *Project) optimize(mode Mode, req Require) (Cost, Cost, any) {
 	}
 	// non-unique: merge incoming req with own ReqGroup(p.columns)
 	seqFix, seqVar, seqApp := p.optSeq(mode, req)
+	// With a requirement, map uses the same source plan plus map overhead.
+	if req.use != ReqNone && seqFix+seqVar < impossible {
+		return seqFix, seqVar, seqApp
+	}
 	mapFix, mapVar, mapApp := p.optMap(mode, req)
 	if seqFix+seqVar <= mapFix+mapVar {
 		return seqFix, seqVar, seqApp
@@ -499,8 +492,6 @@ func (p *Project) optSeq(mode Mode, req Require) (Cost, Cost, any) {
 	}
 	return impossible, impossible, nil
 }
-
-const mapCost = 20 // ???
 
 // optMap estimates the cost of projMap.
 // The map is built incrementally during iteration (not up front),
@@ -543,14 +534,14 @@ func (p *Project) Rewind() {
 
 func (p *Project) rewind() {
 	p.state = iface.Rewound
-	p.curRow = nil
-	p.prevRow = nil
+	p.curRow = Row{}
+	p.prevRow = Row{}
 }
 
 func (p *Project) Get(th *Thread, dir Dir) Row {
 	defer func(t uint64) { p.tget += tsc.Read() - t }(tsc.Read())
 	if p.state.Eof() {
-		return nil
+		return Row{}
 	}
 	var row Row
 	switch p.strat {
@@ -563,7 +554,7 @@ func (p *Project) Get(th *Thread, dir Dir) Row {
 	default:
 		panic(assert.ShouldNotReachHere())
 	}
-	if row != nil {
+	if !row.Eof() {
 		p.state = iface.Within
 		p.ngets++
 	} else {
@@ -579,12 +570,12 @@ func (p *Project) getSeq(th *Thread, dir Dir) Row {
 		// i.e. skip over rows the same as previous output
 		for {
 			row := p.source.Get(th, dir)
-			if row == nil {
+			if row.Eof() {
 				p.prevRow = p.curRow
-				p.curRow = nil
-				return nil
+				p.curRow = Row{}
+				return Row{}
 			}
-			if p.state.Rewound() || p.curRow == nil ||
+			if p.state.Rewound() || p.curRow.Eof() ||
 				!p.header.EqualRows(row, p.curRow, th, p.st) {
 				p.prevRow = p.curRow
 				p.curRow = row
@@ -596,18 +587,18 @@ func (p *Project) getSeq(th *Thread, dir Dir) Row {
 		// i.e. output when next record is different
 		// (to get the same records as NEXT)
 
-		if p.state.Rewound() || (p.prevRow == nil && p.prevDir == Next) {
+		if p.state.Rewound() || (p.prevRow.Eof() && p.prevDir == Next) {
 			p.prevRow = p.source.Get(th, dir)
 		}
 		p.prevDir = dir
 		for {
-			if p.prevRow == nil {
-				p.curRow = nil
-				return nil
+			if p.prevRow.Eof() {
+				p.curRow = Row{}
+				return Row{}
 			}
 			row := p.prevRow
 			p.prevRow = p.source.Get(th, dir)
-			if p.prevRow == nil {
+			if p.prevRow.Eof() {
 				// source reached the front; rewind so Next direction works
 				p.source.Rewind()
 				p.curRow = row
@@ -649,18 +640,18 @@ func (p *Project) getMap(th *Thread, dir Dir) Row {
 	}
 	for {
 		row := p.source.Get(th, dir)
-		if row == nil {
+		if row.Eof() {
 			break
 		}
 		oldRow, existed := p.dedupRow(th, row)
-		if !existed || row.SameAs(oldRow) {
+		if !existed || row.EqualRecs(oldRow) {
 			return row
 		}
 	}
 	if dir == Next {
 		p.indexed = true
 	}
-	return nil
+	return Row{}
 }
 
 func hashCols(row Row, hdr *Header, cols []string, th *Thread, st *SuTran) uint64 {
@@ -681,7 +672,7 @@ func equalCols(x, y Row, hdr *Header, cols []string, th *Thread, st *SuTran) boo
 func (p *Project) buildDedup(th *Thread) {
 	for {
 		row := p.source.Get(th, Next)
-		if row == nil {
+		if row.Eof() {
 			break
 		}
 		p.dedupRow(th, row)
@@ -701,13 +692,7 @@ func (p *Project) dedupRow(th *Thread, row Row) (Row, bool) {
 	} else {
 		if !p.warned && p.dedup.Size() > mapWarn {
 			p.warned = true
-			Warning("project-map large >", mapWarn)
-		}
-		p.derived += row.Derived()
-		if !p.derivedWarned && p.derived > derivedWarn {
-			p.derivedWarned = true
-			Warning("project-map derived large >",
-				derivedWarn, "average", p.derived/p.dedup.Size())
+			Warning("project-map large >", mapWarn, String(p))
 		}
 		return row, false
 	}
@@ -726,8 +711,6 @@ func (p *Project) Select(sels Sels) {
 	p.indexed = false
 	if p.dedup != nil {
 		p.dedup.Clear()
-		p.derived = 0
-		p.derivedWarned = false
 		p.warned = false
 	}
 	p.rewind()

@@ -46,7 +46,12 @@ func (dc *dbmsClient) NewSession() *muxSession {
 
 var _ IDbms = (*muxSession)(nil)
 
-func (ms *muxSession) Admin(admin string, _ *Sviews) {
+func (ms *muxSession) New() IDbms {
+	cs := ms.NewClientSession()
+	return &muxSession{ClientSession: cs}
+}
+
+func (ms *muxSession) Admin(admin string, _ *Sviews, _ *Perms) {
 	ms.PutCmd(commands.Admin).PutStr(admin)
 	ms.Request()
 }
@@ -108,9 +113,8 @@ func (ms *muxSession) Check(full bool) string {
 	return ms.GetStr()
 }
 
-func (ms *muxSession) Close() {
-	ms.PutCmd(commands.EndSession)
-	ms.EndMsg()
+func (ms *muxSession) CloseConn() {
+	ms.EndSession()
 }
 
 func (ms *muxSession) Connections() Value {
@@ -119,7 +123,7 @@ func (ms *muxSession) Connections() Value {
 	return ms.GetVal().(*SuObject)
 }
 
-func (ms *muxSession) Cursor(query string, _ *Sviews) ICursor {
+func (ms *muxSession) Cursor(query string, _ *Sviews, _ *Perms) ICursor {
 	ms.PutCmd(commands.Cursor).PutStr(query)
 	ms.Request()
 	cn := ms.GetInt()
@@ -157,21 +161,21 @@ func (ms *muxSession) Final() int {
 	return ms.GetInt()
 }
 
-func (ms *muxSession) Get(_ *Thread, query Value, dir Dir) (Row, *Header, string) {
+func (ms *muxSession) Get(_ *Thread, query Value, dir Dir) (Row, *Header, string, uint64) {
 	return ms.get(0, query, dir)
 }
 
-func (ms *muxSession) get(tn int, query Value, dir Dir) (Row, *Header, string) {
+func (ms *muxSession) get(tn int, query Value, dir Dir) (Row, *Header, string, uint64) {
 	ms.PutCmd(commands.GetOne).PutByte(byte(dir)).PutInt(tn).PutVal(query)
 	ms.Request()
 	if !ms.GetBool() {
-		return nil, nil, ""
+		return Row{}, nil, "", 0
 	}
 	off := ms.GetInt()
 	hdr := ms.getHdr()
 	tbl := ms.GetStr()
-	row := ms.getRow(off)
-	return row, hdr, tbl
+	row := ms.getRow()
+	return row, hdr, tbl, uint64(off)
 }
 
 func (ms *muxSession) Info() Value {
@@ -214,7 +218,7 @@ func (ms *muxSession) Libraries() []string {
 }
 
 func (ms *muxSession) Schema(table string) string {
-	return ToStr(ms.Exec(nil, SuObjectOf(SuStr("Database.Schema"), SuStr(table))))
+	return ToStr(ms.Exec(nil, SuObjectOf(StrVal("Database.Schema"), StrVal(table))))
 }
 
 func (ms *muxSession) SessionId(th *Thread, id string) string {
@@ -240,7 +244,7 @@ func (ms *muxSession) Timestamp() SuDate {
 	return ms.GetVal().(SuDate)
 }
 
-func (ms *muxSession) Transaction(update bool) ITran {
+func (ms *muxSession) Transaction(update bool, _ *Perms) ITran {
 	ms.PutCmd(commands.Transaction).PutBool(update)
 	ms.Request()
 	tn := ms.GetInt()
@@ -273,7 +277,7 @@ func (ms *muxSession) getHdr() *Header {
 	for range n {
 		s := ms.GetStr()
 		if ascii.IsUpper(s[0]) {
-			s = str.UnCapitalize(s)
+			s = str.Uncapitalize(s)
 		} else if !strings.HasSuffix(s, "_lower!") {
 			fields = append(fields, s)
 		}
@@ -284,8 +288,8 @@ func (ms *muxSession) getHdr() *Header {
 	return NewHeader([][]string{fields}, columns)
 }
 
-func (ms *muxSession) getRow(off int) Row {
-	return Row([]DbRec{{Record: ms.GetRec(), Off: uint64(off)}})
+func (ms *muxSession) getRow() Row {
+	return NewRow(ms.GetRec())
 }
 
 // ------------------------------------------------------------------
@@ -323,7 +327,7 @@ func (tc *muxTran) Delete(_ *Thread, table string, off uint64) {
 	tc.Request()
 }
 
-func (tc *muxTran) Get(_ *Thread, query Value, dir Dir) (Row, *Header, string) {
+func (tc *muxTran) Get(_ *Thread, query Value, dir Dir) (Row, *Header, string, uint64) {
 	return tc.get(tc.tn, query, dir)
 }
 
@@ -361,6 +365,12 @@ func (tc *muxTran) WriteCount() int {
 
 func (tc *muxTran) Num() int {
 	return tc.tn
+}
+
+// SetPerms can't be done on a client transaction
+// because permissions are enforced on the server.
+func (tc *muxTran) SetPerms(*Perms) *Perms {
+	panic("can't SetPerms on client transaction")
 }
 
 func (tc *muxTran) String() string {
@@ -444,16 +454,16 @@ func (ms *muxSession) newClientQuery(qn int) *muxQuery {
 
 var _ IQuery = (*muxQuery)(nil)
 
-func (q *muxQuery) Get(_ *Thread, dir Dir) (Row, string) {
+func (q *muxQuery) Get(_ *Thread, dir Dir) (Row, string, uint64) {
 	q.PutCmd(commands.Get).PutByte(byte(dir)).PutInt(0).PutInt(q.id)
 	q.Request()
 	if !q.GetBool() {
-		return nil, ""
+		return Row{}, "", 0
 	}
 	off := q.GetInt()
 	table := q.GetStr()
-	row := q.getRow(off)
-	return row, table
+	row := q.getRow()
+	return row, table, uint64(off)
 }
 
 func (q *muxQuery) Output(_ *Thread, rec Record) {
@@ -472,15 +482,15 @@ func (ms *muxSession) newClientCursor(cn int) *muxCursor {
 
 var _ ICursor = (*muxCursor)(nil)
 
-func (q *muxCursor) Get(_ *Thread, tran ITran, dir Dir) (Row, string) {
+func (q *muxCursor) Get(_ *Thread, tran ITran, dir Dir) (Row, string, uint64) {
 	t := tran.(*muxTran)
 	q.PutCmd(commands.Get).PutByte(byte(dir)).PutInt(t.tn).PutInt(q.id)
 	q.Request()
 	if !q.GetBool() {
-		return nil, ""
+		return Row{}, "", 0
 	}
 	off := q.GetInt()
 	table := q.GetStr()
-	row := q.getRow(off)
-	return row, table
+	row := q.getRow()
+	return row, table, uint64(off)
 }

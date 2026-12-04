@@ -9,7 +9,11 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"strconv"
+	"sync"
 	"sync/atomic"
+	"time"
+	"unsafe"
 
 	"github.com/apmckinlay/gsuneido/core"
 	"github.com/apmckinlay/gsuneido/db19/index"
@@ -22,6 +26,7 @@ import (
 	"github.com/apmckinlay/gsuneido/options"
 	"github.com/apmckinlay/gsuneido/util/assert"
 	"github.com/apmckinlay/gsuneido/util/cksum"
+	"github.com/apmckinlay/gsuneido/util/exit"
 	"github.com/apmckinlay/gsuneido/util/hacks"
 	"github.com/apmckinlay/gsuneido/util/set"
 	"github.com/apmckinlay/gsuneido/util/sortlist"
@@ -49,8 +54,13 @@ type Database struct {
 	closed    atomic.Bool
 	corrupted atomic.Bool
 
-	stats stats.Stats
-	busy  stats.BusyTally
+	stats    atomic.Pointer[stats.Stats]
+	busy     stats.BusyTally
+	busyOnce sync.Once
+
+	// schemaCache holds recent schema-table materializations, keyed by
+	// schema HAMT identity. See schema.go.
+	schemaCache schemaCache
 }
 
 const magic = "gsndo004"
@@ -58,6 +68,8 @@ const magicBase = "gsndo"
 const tailSize = 8 // len(shutdown/corrupt)
 const shutdown = "\x2b\xc1\x85\x63\x8d\x71\x65\x6d"
 const corrupt = "\xff\xff\xff\xff\xff\xff\xff\xff"
+
+const maxTables = 4000
 
 // StatsTableName is the name of the system table that stores persistent
 // column statistics used by the query optimizer.
@@ -136,7 +148,7 @@ func OpenDbStor(store *stor.Stor, mode stor.Mode, check bool) (db *Database, err
 			return nil, err
 		}
 	}
-	db.stats = ReadStats(db)
+	db.SetStats(ReadStats(db))
 	return db, nil
 }
 
@@ -226,13 +238,21 @@ func (db *Database) unlockSchema() {
 	db.schemaLock.Store(false)
 }
 
-func (db *Database) create(state *DbState, schema *schema.Schema) {
-	schema.Check()
-	ts := &meta.Schema{Schema: *schema}
+func (db *Database) create(state *DbState, sch *schema.Schema) {
+	nTables := 0
+	for range state.Meta.Tables() {
+		nTables++
+	}
+	if nTables >= maxTables {
+		panic("too many tables (limit " + strconv.Itoa(maxTables) + ")")
+	}
+	sch.Check()
+	schema.CheckUniqueIndexes(sch.Table, sch.Indexes, sch.Indexes)
+	ts := &meta.Schema{Schema: *sch}
 	ts.SetupIndexes()
 	indexes := db.createIndexes(ts.Indexes)
-	ti := meta.NewInfo(schema.Table, indexes, 0, 0)
-	state.Meta = state.Meta.PutNew(ts, ti, schema)
+	ti := meta.NewInfo(sch.Table, indexes, 0, 0)
+	state.Meta = state.Meta.PutNew(ts, ti, sch)
 }
 
 func (db *Database) createIndexes(idxs []schema.Index) []*index.Overlay {
@@ -252,10 +272,9 @@ func (db *Database) BtreeBuilder() *btree.Builder {
 	return btree.NewBuilder(db.Store)
 }
 
+// Ensure assumes the schema is not already a subset
+// (callers should check SchemaSubset first, e.g. to skip permission checks).
 func (db *Database) Ensure(sch *schema.Schema) {
-	if db.schemaSubset(sch) {
-		return // nothing to do, common fast case
-	}
 	db.lockSchema()
 	defer db.unlockSchema()
 	handled := false
@@ -305,8 +324,8 @@ func (db *Database) Ensure(sch *schema.Schema) {
 	})
 }
 
-// schemaSubset returns whether the table (ts) already has the ensure schema
-func (db *Database) schemaSubset(schema *schema.Schema) bool {
+// SchemaSubset returns whether the table (ts) already has the ensure schema
+func (db *Database) SchemaSubset(schema *schema.Schema) bool {
 	state := db.GetState()
 	ts := state.Meta.GetRoSchema(schema.Table)
 	if ts == nil || // table doesn't exist
@@ -367,8 +386,11 @@ func (db *Database) buildIndexes(table string,
 	if len(newIdxs) == 0 {
 		return nil
 	}
-	rt := db.NewReadTran()
+	rt := db.NewReadTran(core.AllPerms)
 	ti := rt.meta.GetRoInfo(table)
+	if ti == nil {
+		panic("nonexistent table: " + table)
+	}
 	if ti.Nrows == 0 {
 		return nil
 	}
@@ -535,6 +557,11 @@ func (db *Database) AlterDrop(schema *schema.Schema) bool {
 			}
 		})
 	})
+	if result && len(schema.Indexes) > 0 {
+		// indexes are tracked by ordinal, so drop any scan weights
+		// recorded against the old ordinals
+		db.busy.ResetScans(schema.Table)
+	}
 	return result
 }
 
@@ -657,6 +684,15 @@ func IndexKey(store *stor.Stor, is *ixkey.Spec, recoff uint64) string {
 	return is.Key(OffToRec(store, recoff))
 }
 
+// RecToOff returns the database offset of rec, or zero for a derived record.
+func RecToOff(store *stor.Stor, rec core.Record) uint64 {
+	if rec == "" {
+		return 0
+	}
+	off, _ := store.OffsetOf(unsafe.StringData(string(rec)))
+	return off
+}
+
 func OffToRec(store *stor.Stor, off uint64) core.Record {
 	buf := store.Data(off)
 	size := core.RecLen(buf)
@@ -679,7 +715,7 @@ func ReadStats(db *Database) stats.Stats {
 			log.Println("ERROR ReadStats:", r)
 		}
 	}()
-	rt := db.NewReadTran()
+	rt := db.NewReadTran(core.AllPerms)
 	defer rt.Abort()
 	ti := rt.GetInfo(StatsTableName)
 	if ti == nil || ti.Nrows == 0 {
@@ -699,11 +735,65 @@ func ReadStats(db *Database) stats.Stats {
 	return stats.UnpackStats(data)
 }
 
+const busyInterval = 2 * time.Hour
+
 // BusyAdd adds a column with a given weight to the BusyTally.
 func (db *Database) BusyAdd(col string, weight int) {
+	db.busyOnce.Do(db.initBusy)
 	db.busy.Add(col, weight)
 }
 
+func (db *Database) busyAddScan(table string, index, cost int) {
+	db.busyOnce.Do(db.initBusy)
+	db.busy.AddScan(table, index, cost)
+}
+
+func (db *Database) initBusy() {
+	go func() {
+		ticker := time.NewTicker(busyInterval)
+		for range ticker.C {
+			db.saveBusy()
+		}
+	}()
+	startTime := time.Now()
+	exit.Add("busy", func() { // for testing/development
+		if time.Since(startTime) < busyInterval {
+			db.saveBusy()
+		}
+	})
+}
+
+func (db *Database) saveBusy() {
+	meta := db.GetState().Meta
+	getIndexes := func(table string) [][]string {
+		ts := meta.GetRoSchema(table)
+		if ts == nil {
+			return nil
+		}
+		indexes := make([][]string, len(ts.Indexes))
+		for i, ix := range ts.Indexes {
+			indexes[i] = ix.Columns
+		}
+		return indexes
+	}
+	db.busy.Save(getIndexes)
+}
+
+// Stats returns the current stats. The result must be treated as immutable.
 func (db *Database) Stats() stats.Stats {
-	return db.stats
+	if p := db.stats.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// ClearStats discards the in-memory query optimizer statistics.
+func (db *Database) ClearStats() {
+	db.stats.Store(nil)
+}
+
+// SetStats replaces the in-memory query optimizer statistics.
+// It is used after regenerating the persistent stats table.
+func (db *Database) SetStats(st stats.Stats) {
+	db.stats.Store(&st)
 }

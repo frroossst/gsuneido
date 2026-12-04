@@ -6,7 +6,9 @@ package core
 import (
 	"fmt"
 	"strings"
+	"unsafe"
 
+	"github.com/apmckinlay/gsuneido/util/nocopy"
 	"github.com/apmckinlay/gsuneido/util/pack"
 )
 
@@ -82,6 +84,34 @@ func RecLen(r []byte) int {
 		j := hdrlen
 		return (int(r[j]) << 24) | (int(r[j+1]) << 16) |
 			(int(r[j+2]) << 8) | int(r[j+3])
+	default:
+		panic("invalid record type")
+	}
+}
+
+// RecLenPtr reads only the header bytes needed to determine the record length.
+// p must point to at least 1, 3, 4, or 6 readable bytes, depending on the type.
+func RecLenPtr(p *byte) int {
+	// Keep the common format small enough to inline into Row.Get.
+	if *p>>6 == type8 {
+		return int((*[hdrlen + 1]byte)(unsafe.Pointer(p))[hdrlen])
+	}
+	return recLenSlow(p)
+}
+
+//go:noinline
+func recLenSlow(p *byte) int {
+	if *p == 0 {
+		return 1
+	}
+	switch *p >> 6 {
+	case type16:
+		r := (*[hdrlen + 2]byte)(unsafe.Pointer(p))
+		return (int(r[hdrlen]) << 8) | int(r[hdrlen+1])
+	case type32:
+		r := (*[hdrlen + 4]byte)(unsafe.Pointer(p))
+		return (int(r[hdrlen]) << 24) | (int(r[hdrlen+1]) << 16) |
+			(int(r[hdrlen+2]) << 8) | int(r[hdrlen+3])
 	default:
 		panic("invalid record type")
 	}
@@ -176,14 +206,20 @@ func (r Record) Truncate(n int) Record {
 // ------------------------------------------------------------------
 
 // RecordBuilder is used to construct records. Zero value is ready to use.
+// WARNING: should not be copied or passed by value.
 type RecordBuilder struct {
+	buf  [4]Packable // first so it's cache aligned
 	vals []Packable
+	_    nocopy.Marker
 }
 
 const MaxValues = 0x3fff
 
 // Add appends a Packable
 func (b *RecordBuilder) Add(p Packable) *RecordBuilder {
+	if b.vals == nil {
+		b.vals = b.buf[:0]
+	}
 	b.vals = append(b.vals, p)
 	return b
 }
@@ -191,7 +227,7 @@ func (b *RecordBuilder) Add(p Packable) *RecordBuilder {
 // AddRaw appends a string containing an already packed value
 func (b *RecordBuilder) AddRaw(s string) *RecordBuilder {
 	if s == "" {
-		b.Add(SuStr(""))
+		b.Add(EmptyStr)
 	} else {
 		b.Add(Packed(s))
 	}
@@ -218,7 +254,11 @@ func (p Packed) PackSize2(*uint64, PackStack) int {
 // Trim removes trailing empty fields
 func (b *RecordBuilder) Trim() *RecordBuilder {
 	n := len(b.vals)
-	for n > 0 && b.vals[n-1] == SuStr("") {
+	for n > 0 {
+		v, ok := b.vals[n-1].(Value)
+		if !ok || !IsEmptyStr(v) {
+			break
+		}
 		n--
 	}
 	b.vals = b.vals[:n]
@@ -229,7 +269,13 @@ func (b *RecordBuilder) Trim() *RecordBuilder {
 
 const maxRecordLen = 1_000_000
 
+// emptyRecord is the canonical representation of a record with no values.
+const emptyRecord = Record("\x00")
+
 func (b *RecordBuilder) Build() Record {
+	if len(b.vals) == 0 {
+		return emptyRecord
+	}
 	bi := b.PreBuild()
 	return b.BuildInto(make([]byte, 0, bi.size), bi)
 }

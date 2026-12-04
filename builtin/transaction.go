@@ -20,7 +20,7 @@ func Transaction(th *Thread, args []Value) Value {
 	} else {
 		update = !ToBool(args[0])
 	}
-	itran := th.Dbms().Transaction(update)
+	itran := th.Dbms().Transaction(update, th.Perms())
 	st := NewSuTran(itran, update)
 	if args[2] == False {
 		return st
@@ -83,6 +83,14 @@ func tran_Query(th *Thread, as *ArgSpec, this Value, args []Value) Value {
 	return th.Call(args[1], q)
 }
 
+var requestRegex = regex.Compile(`(?i)\A(insert|delete|update)\>`)
+
+func mustNotBeAction(query string) {
+	if requestRegex.Matches(query) {
+		panic("transaction.Query: use QueryDo for insert, delete, or update requests")
+	}
+}
+
 var _ = method(tran_QueryDo, "(@args) :number")
 
 var queryParams = params("(query)")
@@ -111,18 +119,18 @@ func tran_QueryLast(th *Thread, this Value, args []Value) Value {
 }
 
 func tranQueryOne(th *Thread, st *SuTran, args Value, dir Dir) Value {
-	row, hdr, table := st.GetRow(th, args, dir)
-	if row == nil {
+	row, hdr, table, off := st.GetRow(th, args, dir)
+	if row.Eof() {
 		return False
 	}
-	return SuRecordFromRow(row, hdr, table, st)
+	return SuRecordFromRow(row, hdr, table, st, off)
 }
 
 var _ = method(tran_QueryEmptyQ, "(@args) :boolean")
 
 func tran_QueryEmptyQ(th *Thread, this Value, args []Value) Value {
-	row, _, _ := this.(*SuTran).GetRow(th, args[0], Any)
-	return SuBool(row == nil)
+	row, _, _, _ := this.(*SuTran).GetRow(th, args[0], Any)
+	return SuBool(row.Eof())
 }
 
 var _ = method(tran_ReadCount, "() :number")
@@ -156,10 +164,13 @@ func tran_Asof(this, arg Value) Value {
 	return this.(*SuTran).Asof(arg)
 }
 
-var requestRegex = regex.Compile(`(?i)\A(insert|delete|update)\>`)
+var _ = method(tran_TableInfo, "(table: string)")
 
-func mustNotBeAction(query string) {
-	if requestRegex.Matches(query) {
-		panic("transaction.Query: use QueryDo for insert, delete, or update requests")
-	}
+func tran_TableInfo(th *Thread, this Value, args []Value) Value {
+	tran := this.(*SuTran)
+	table := ToStr(args[0])
+	nrows, size := tran.TableInfo(table)
+	th.ReturnMulti = append(th.ReturnMulti[:0],
+		IntVal(nrows), IntVal(size))
+	return nil
 }

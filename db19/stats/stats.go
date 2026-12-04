@@ -83,6 +83,16 @@ func (stats StatsTally) Complete() {
 	}
 }
 
+// IsEmpty returns true if there are no columns with data to pack
+func (stats StatsTally) IsEmpty() bool {
+	for _, st := range stats {
+		if _, count := filterStatsCols(st); count != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // PackSize returns the size of the byte slice that Encode will produce
 func (stats StatsTally) PackSize(*uint64) int {
 	strlen := func(s string) int {
@@ -282,6 +292,7 @@ func (stats Stats) PointFrac(table, col, value string) (float64, bool) {
 // and column that have a value in the specified range.
 // `from` is inclusive, `to` is exclusive.
 // The result is clamped to [0,1].
+// Nonempty ranges outside the sampled bounds have unknown selectivity.
 func (stats Stats) RangeFrac(table, col, from, to string) (float64, bool) {
 	ts, ok := stats[table]
 	if !ok {
@@ -294,7 +305,12 @@ func (stats Stats) RangeFrac(table, col, from, to string) (float64, bool) {
 	if from >= to {
 		return 0, true
 	}
-	frac := fracLess(cs.Quantiles, to) - fracLess(cs.Quantiles, from)
+	qs := cs.Quantiles
+	// Sampled bounds can miss both existing values and newer data.
+	if len(qs) == 0 || from > qs[len(qs)-1] || to <= qs[0] {
+		return 0, false
+	}
+	frac := fracLess(qs, to) - fracLess(qs, from)
 	return clamp01(frac), true
 }
 
@@ -314,6 +330,10 @@ func fracLess(quantiles []string, x string) float64 {
 	}
 	// pos = number of quantiles strictly less than x
 	pos := sort.Search(n, func(i int) bool { return quantiles[i] >= x })
+	// Retain the last interval until x passes the sampled maximum.
+	if pos == n-1 {
+		pos--
+	}
 	frac := float64(pos) / float64(n-1)
 	if frac > 1 {
 		frac = 1

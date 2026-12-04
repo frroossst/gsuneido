@@ -24,7 +24,7 @@ func init() {
 func Random(th *Thread, args []Value) Value {
 	initRand(th)
 	if args[0] == False {
-		return Int64Val(th.Rand.Int64())
+		return IntVal(th.Rand.Int())
 	}
 	limit := IfInt(args[0])
 	return IntVal(th.Rand.IntN(limit))
@@ -56,7 +56,7 @@ func rnd_Bytes(arg Value) Value {
 	}
 	buf := make([]byte, n)
 	crypto.Read(buf)
-	return SuStr(hacks.BStoS(buf))
+	return StrVal(hacks.BStoS(buf))
 }
 
 var _ = staticMethod(rnd_Members, "() :object")

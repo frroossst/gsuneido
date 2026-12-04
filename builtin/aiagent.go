@@ -4,7 +4,9 @@
 package builtin
 
 import (
+	"fmt"
 	"log"
+	"path/filepath"
 
 	. "github.com/apmckinlay/gsuneido/core"
 	"github.com/apmckinlay/gsuneido/llm"
@@ -28,13 +30,13 @@ func AiAgent(th *Thread, args []Value) Value {
 	callback := args[3]
 	prompt := ToStr(args[4])
 	callback.SetConcurrent()
-	t2 := NewThread(th)
-	th.Call(callback, SuStr(model), EmptyStr)
+	t2 := th.NewChild()
+	th.Call(callback, StrVal(model), EmptyStr)
 
 	a := &suAgent{
 		th:       t2,
 		callback: callback,
-		agent: llm.NewAgent(baseURL, apiKey, model, prompt,
+		agent: llm.NewAgent(th, baseURL, apiKey, model, prompt,
 			outputCallback(t2, callback), EnableSandbox, DisableSandbox),
 	}
 	return a
@@ -83,11 +85,11 @@ func outputCallback(th *Thread, callback Value) func(what, data string, approval
 			}
 		}()
 		if approval == nil {
-			th.Call(callback, SuStr(what), SuStr(data))
+			th.Call(callback, StrVal(what), StrVal(data))
 			return
 		}
 		ta := &suToolApproval{approval: approval}
-		th.Call(callback, SuStr(what), SuStr(data), ta)
+		th.Call(callback, StrVal(what), StrVal(data), ta)
 	}
 }
 
@@ -111,19 +113,66 @@ func toolapproval_Deny(this Value, text Value) Value {
 var _ = method(toolapproval_Before, "() :string")
 
 func toolapproval_Before(this Value) Value {
-	return SuStr(this.(*suToolApproval).approval.Before)
+	return StrVal(this.(*suToolApproval).approval.Before)
 }
 
 var _ = method(toolapproval_After, "() :string")
 
 func toolapproval_After(this Value) Value {
-	return SuStr(this.(*suToolApproval).approval.After)
+	return StrVal(this.(*suToolApproval).approval.After)
 }
 
-var _ = method(agent_Input, "(input :string) :void")
+var _ = method(agent_Input, "(input :string, files = #()) :void")
 
-func agent_Input(this, input Value) Value {
-	this.(*suAgent).agent.Input(ToStr(input))
+func agent_Input(th *Thread, this Value, args []Value) Value {
+	input := ToStr(args[0])
+	files, ok := args[1].ToContainer()
+	if !ok {
+		files = SuObjectOf(args[1])
+	}
+	if files.NamedSize() != 0 {
+		panic("AiAgent.Input: files must be a list of file names")
+	}
+	var attachments []llm.ContentPart
+	var names []string
+	totalSize := 0
+	for i := 0; i < files.ListSize(); i++ {
+		file := ToStr(files.ListGet(i))
+		if file == "" {
+			continue
+		}
+		path, err := sandboxPath("AiAgent.Input", file)
+		if err != nil {
+			th.ReturnThrow = true
+			return SuStr(err.Error())
+		}
+		attachment, size, err := llm.ReadAttachment(path)
+		if err != nil {
+			th.ReturnThrow = true
+			return StrCat("AiAgent.Input: ", filepath.Base(file), ": ", err.Error())
+		}
+		totalSize += size
+		if totalSize > llm.MaxTotalAttachmentSize {
+			th.ReturnThrow = true
+			return SuStr("AiAgent.Input: attachments exceed the 25 MB total limit")
+		}
+		attachments = append(attachments, attachment)
+		names = append(names, filepath.Base(file))
+	}
+	if len(names) > 0 {
+		if input != "" {
+			input += "\n\n"
+		}
+		if len(names) == 1 {
+			input += "Attached file: " + names[0]
+		} else {
+			input += "Attached files (in attachment order):"
+			for i, name := range names {
+				input += fmt.Sprintf("\n%d. %s", i+1, name)
+			}
+		}
+	}
+	this.(*suAgent).agent.Input(input, attachments...)
 	return nil
 }
 
@@ -141,6 +190,25 @@ func agent_SetModel(this, model Value) Value {
 	return nil
 }
 
+var _ = method(agent_GetModel, "() :string")
+
+func agent_GetModel(this Value) Value {
+	return SuStr(this.(*suAgent).agent.GetModel())
+}
+
+var _ = method(agent_SetEffort, "(level :string) :void")
+
+func agent_SetEffort(this, level Value) Value {
+	this.(*suAgent).agent.SetEffort(ToStr(level))
+	return nil
+}
+
+var _ = method(agent_GetResponseModel, "() :string")
+
+func agent_GetResponseModel(this Value) Value {
+	return SuStr(this.(*suAgent).agent.GetResponseModel())
+}
+
 var _ = method(agent_ClearHistory, "() :void")
 
 func agent_ClearHistory(this Value) Value {
@@ -156,7 +224,7 @@ func agent_LoadConversation(th *Thread, this Value, args []Value) Value {
 		outputCallback(a.th, a.callback))
 	if err != nil {
 		th.ReturnThrow = true
-		return SuStr("LoadConversation: " + err.Error())
+		return StrCat("LoadConversation: ", err.Error())
 	}
 	return True
 }

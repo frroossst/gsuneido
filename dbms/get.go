@@ -9,8 +9,10 @@ import (
 
 	. "github.com/apmckinlay/gsuneido/core"
 	"github.com/apmckinlay/gsuneido/core/trace"
+	"github.com/apmckinlay/gsuneido/db19"
 	qry "github.com/apmckinlay/gsuneido/dbms/query"
 	"github.com/apmckinlay/gsuneido/util/assert"
+	"github.com/apmckinlay/gsuneido/util/set"
 	"github.com/apmckinlay/gsuneido/util/str"
 )
 
@@ -18,7 +20,7 @@ type Sels = qry.Sels
 
 var slow = map[Dir]int{Only: 100, Any: 2000}
 
-func get(th *Thread, tran qry.QueryTran, args Value, dir Dir) (Row, *Header, string) {
+func get(th *Thread, tran qry.QueryTran, args Value, dir Dir) (Row, *Header, string, uint64) {
 	defer UseMainSuneido(th)()
 
 	// for dir == Strat
@@ -30,8 +32,12 @@ func get(th *Thread, tran qry.QueryTran, args Value, dir Dir) (Row, *Header, str
 	if dir == Only || dir == Any ||
 		(dir == Strat && qry.GetSort(query) == "") {
 		query = qry.StripSort(query)
-		if row, hdr, s := fastGet(th, tran, query, ob, dir); hdr != nil {
-			return row, hdr, s
+		if row, hdr, s, ok := fastGet(th, tran, query, ob, dir); ok {
+			var off uint64
+			if !row.Eof() {
+				off = db19.RecToOff(tran.GetStore(), row.Get(0))
+			}
+			return row, hdr, s, off
 		}
 	}
 	if where := getWhere(ob); where != "" {
@@ -55,7 +61,7 @@ func get(th *Thread, tran qry.QueryTran, args Value, dir Dir) (Row, *Header, str
 		n, _ := q.Nrows()
 		return existsRow, existsHdr, fmt.Sprint(qry.Strategy(q), "\n",
 			"[nrecs~ ", trace.Number(n),
-			" cost~ ", trace.Number(fixcost+varcost), "]")
+			" cost~ ", trace.Number(fixcost+varcost), "]"), 0
 	}
 	trace.Query.Println(dir, fixcost+varcost, "-", query)
 	d := dir
@@ -68,56 +74,41 @@ func get(th *Thread, tran qry.QueryTran, args Value, dir Dir) (Row, *Header, str
 			Warning(dir, "slow:", w.InCount(), query)
 		}
 	}
-	if row == nil {
-		return nil, nil, ""
+	if row.Eof() {
+		return Row{}, nil, "", 0
 	} else if dir == Any {
-		return existsRow, existsHdr, ""
+		return existsRow, existsHdr, "", 0
 	}
-	if dir == Only && !single(q) && q.Get(th, Next) != nil {
+	if dir == Only && !single(q) && !q.Get(th, Next).Eof() {
 		panic("Query1 not unique: " + query)
 	}
-	return row, q.Header(), q.Updateable()
+	return row, q.Header(), q.Updateable(), db19.RecToOff(tran.GetStore(), row.Get(0))
 }
 
-var existsRow Row = []DbRec{{Record: "x"}}
+var existsRow = NewRow("\x00")
 var existsHdr = SimpleHeader([]string{"x"})
 
 func getQuery(ob *SuObject) string {
 	if ob.ListSize() >= 1 {
 		return ToStr(ob.ListGet(0))
-	} else if q := ob.NamedGet(SuStr("query")); q != nil {
+	} else if q := ob.NamedGet(StrVal("query")); q != nil {
 		return ToStr(q)
 	}
 	return ""
 }
 
-type iTable interface {
-	qry.Query
-	Name() string
-	UniqueIndexes() [][]string
-	SetIndex(index []string, mode qry.Mode)
-	Clone() *qry.Table
-}
-
-var _ iTable = (*qry.Table)(nil)
-var _ iTable = (*qry.Tables)(nil)
-var _ iTable = (*qry.Columns)(nil)
-var _ iTable = (*qry.Indexes)(nil)
-var _ iTable = (*qry.Views)(nil)
-var _ iTable = (*qry.StatsTable)(nil)
-
-// fastGet returns a nil Header to indicate it was not applicable
-func fastGet(th *Thread, tran qry.QueryTran, query string, ob *SuObject, dir Dir) (row Row, hdr *Header, strarg string) {
+// fastGet returns ok=false to indicate it was not applicable.
+// When ok is true the result is authoritative, even when no row was found
+// (in which case hdr is nil, matching the normal path in get).
+func fastGet(th *Thread, tran qry.QueryTran, query string, ob *SuObject, dir Dir) (row Row, hdr *Header, strarg string, ok bool) {
 	strarg = query
 	table := qry.JustTable(query)
 	if table == "" || tran.GetView(table) != "" {
 		return
 	}
-	tbl, ok := qry.NewTable(tran, table).(iTable)
-	if !ok {
-		return
-	}
+	tbl := qry.NewTable(tran, table)
 	sels := make(Sels, 0, ob.NamedSize())
+	fields := make([]string, 0, ob.NamedSize())
 	iter := ob.Iter2(false, true)
 	for k, v := iter(); v != nil; k, v = iter() {
 		field := ToStr(k)
@@ -125,61 +116,70 @@ func fastGet(th *Thread, tran qry.QueryTran, query string, ob *SuObject, dir Dir
 			continue
 		}
 		sels = append(sels, qry.NewSel(field, Pack(v.(Packable))))
+		fields = append(fields, field)
+	}
+	if !set.HasSubset(tbl.Columns(), fields) {
+		// invalid named argument(s): let the normal path report the error
+		// (it validates columns when building the where)
+		return Row{}, nil, "", false
 	}
 	switch dir {
 	case Strat:
 		_, strarg, _ = getIndex(th, tran, tbl, sels, dir)
 		if strarg == "" {
-			return nil, nil, ""
+			return Row{}, nil, "", false
 		}
-		return existsRow, existsHdr, strarg
+		return existsRow, existsHdr, strarg, true
 	case Only:
-		row, hdr = getLookup(th, tran, tbl, sels, dir)
+		row, hdr, ok = getLookup(th, tran, tbl, sels, dir)
 		return
 	case Any:
-		row, hdr = getExists(th, tran, tbl, sels, dir)
+		row, hdr, ok = getExists(th, tran, tbl, sels, dir)
 		return
 	}
 	panic(assert.ShouldNotReachHere())
 }
 
-func getLookup(th *Thread, tran qry.QueryTran, table iTable, sels Sels, dir Dir) (Row, *Header) {
+func getLookup(th *Thread, tran qry.QueryTran, table *qry.Table, sels Sels, dir Dir) (row Row, hdr *Header, ok bool) {
 	single, _, getfn := getIndex(th, tran, table, sels, dir)
 	if getfn == nil {
-		return nil, nil
-	}
-	row := getfn()
-	if row != nil && !single {
-		if r2 := getfn(); r2 != nil {
-			panic("Query1 not unique")
-		}
-	}
-	return row, table.Header()
-}
-
-func getExists(th *Thread, tran qry.QueryTran, table iTable, sels Sels, dir Dir) (row Row, hdr *Header) {
-	_, _, getfn := getIndex(th, tran, table, sels, dir)
-	if getfn == nil {
-		return nil, nil
+		return Row{}, nil, false
 	}
 	row = getfn()
-	if row != nil {
-		return existsRow, existsHdr
+	if !row.Eof() && !single && !getfn().Eof() {
+		panic("Query1 not unique")
 	}
-	return nil, existsHdr
+	if row.Eof() {
+		// no row: handled, but no header, to match the normal path in get
+		return Row{}, nil, true
+	}
+	return row, table.Header(), true
 }
 
-func getIndex(th *Thread, tran qry.QueryTran, table iTable,
+func getExists(th *Thread, tran qry.QueryTran, table *qry.Table, sels Sels, dir Dir) (row Row, hdr *Header, ok bool) {
+	_, _, getfn := getIndex(th, tran, table, sels, dir)
+	if getfn == nil {
+		return Row{}, nil, false
+	}
+	row = getfn()
+	if !row.Eof() {
+		return existsRow, existsHdr, true
+	}
+	// no row: handled, but no header, to match the normal path in get
+	return Row{}, nil, true
+}
+
+func getIndex(th *Thread, tran qry.QueryTran, table *qry.Table,
 	sels Sels, dir Dir) (single bool, strat string,
 	getfn func() Row) {
 	st := qry.MakeSuTran(tran)
 	hdr := table.Header()
 	filter := func(osels Sels, row Row) Row {
-		if row != nil {
+		if !row.Eof() {
 			rr := NewRowRec(row, hdr, th, st)
 			for col, val := range osels.All() {
 				if rr.GetRawVal(col) != val {
-					return nil
+					return Row{}
 				}
 			}
 		}
@@ -187,9 +187,6 @@ func getIndex(th *Thread, tran qry.QueryTran, table iTable,
 	}
 	if len(sels) == 0 {
 		indexes := table.Indexes()
-		if len(indexes) == 0 {
-			return // eg. schema table, let the normal path handle it
-		}
 		table.SetIndex(indexes[0], qry.ReadMode)
 		strat = "no select: " + table.String()
 		trace.QueryOpt.Println(dir, strat)
@@ -237,7 +234,7 @@ func getIndex(th *Thread, tran qry.QueryTran, table iTable,
 		return false, strat, func() Row {
 			for n := 0; ; n++ {
 				row := table.Get(th, Next)
-				if row == nil || nil != filter(sels, row) {
+				if row.Eof() || !filter(sels, row).Eof() {
 					if n > slow[dir] {
 						Warning(dir, "slow:", n, table, formatFieldsVals(sels))
 					}
@@ -247,7 +244,7 @@ func getIndex(th *Thread, tran qry.QueryTran, table iTable,
 		}
 	}
 	strat = "multiple indexes: " + table.Name()
-	tables := make([]iTable, len(indexes))
+	tables := make([]*qry.Table, len(indexes))
 	for i, idx := range indexes {
 		tables[i] = table.Clone()
 		tables[i].SetIndex(idx, qry.ReadMode)
@@ -263,8 +260,8 @@ func getIndex(th *Thread, tran qry.QueryTran, table iTable,
 					continue
 				}
 				row := tbl.Get(th, Next)
-				if row == nil ||
-					(!row.SameAs(prevRow) && nil != filter(sels, row)) {
+				if row.Eof() ||
+					(!row.EqualRecs(prevRow) && !filter(sels, row).Eof()) {
 					trace.QueryOpt.Println(dir, "multi", tbl)
 					if n > slow[dir] {
 						Warning(dir, "slow:", n, tbl, formatFieldsVals(sels))

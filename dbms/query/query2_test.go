@@ -33,7 +33,7 @@ func TestQuery(t *testing.T) {
 	MakeSuTran = func(qt QueryTran) *SuTran {
 		return nil
 	}
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	s := `bln join by(ik,b2) ((ivc where ik is "") leftjoin by(ck) (cus extend b2 = c1))`
 	fmt.Println("----------------")
 	fmt.Println(Format(tran, s))
@@ -54,7 +54,7 @@ func TestQuery(t *testing.T) {
 	hashes := make(map[uint64]struct{})
 	for {
 		row := q.Get(th, Next)
-		if row == nil {
+		if row.Eof() {
 			break
 		}
 		// fmt.Println(row2str(hdr, row))
@@ -70,15 +70,15 @@ func TestQuery(t *testing.T) {
 }
 
 // func row2str(hdr *Header, row Row) string {
-// 	if row == nil {
+// 	if row.Eof() {
 // 		return "nil"
 // 	}
 // 	var sb strings.Builder
 // 	sep := ""
 // 	for _, col := range hdr.Columns {
 // 		val := row.GetVal(hdr, col, nil, nil)
-// 		if val != EmptyStr {
-// 			fmt.Fprint(&sb, sep, col, "=", AsStr(val))
+// 		if s := AsStr(val); s != "" {
+// 			fmt.Fprint(&sb, sep, col, "=", s)
 // 			sep = " "
 // 		}
 // 	}
@@ -121,7 +121,7 @@ func TestQuery2(t *testing.T) {
 	MakeSuTran = func(qt QueryTran) *SuTran {
 		return nil
 	}
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	s := `aln where ik is "67" sort ik`
 	q := ParseQuery(s, tran, nil)
 	// trace.QueryOpt.Set()
@@ -142,11 +142,11 @@ func BenchmarkProject_Old(b *testing.B) {
 	MakeSuTran = func(qt QueryTran) *SuTran {
 		return nil
 	}
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery("gl_transactions", tran, nil)
 	q, _, _ = Setup(q, ReadMode, tran)
 	data := make([]Row, 0, 1000)
-	for row := q.Get(nil, Next); row != nil; row = q.Get(nil, Next) {
+	for row := q.Get(nil, Next); !row.Eof(); row = q.Get(nil, Next) {
 		data = append(data, row)
 	}
 	hdr := q.Header()
@@ -170,11 +170,11 @@ func BenchmarkProject_Hmap(b *testing.B) {
 	MakeSuTran = func(qt QueryTran) *SuTran {
 		return nil
 	}
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery("gl_transactions", tran, nil)
 	q, _, _ = Setup(q, ReadMode, tran)
 	data := make([]Row, 0, 1000)
-	for row := q.Get(nil, Next); row != nil; row = q.Get(nil, Next) {
+	for row := q.Get(nil, Next); !row.Eof(); row = q.Get(nil, Next) {
 		data = append(data, row)
 	}
 	hdr := q.Header()
@@ -229,8 +229,8 @@ func TestHeader_Union(t *testing.T) {
 	hdr := JoinHeaders(hdr1, hdr2)
 	rec1 := new(RecordBuilder).Add(IntVal(1)).Add(IntVal(2)).Add(IntVal(3)).Build()
 	rec2 := new(RecordBuilder).Add(IntVal(11)).Add(IntVal(33)).Build()
-	row1 := Row{DbRec{Record: rec1}, DbRec{}}
-	row2 := Row{DbRec{}, DbRec{Record: rec2}}
+	row1 := NewRow(rec1).With("")
+	row2 := NewRow("").With(rec2)
 
 	th := &Thread{}
 	assert.This(row1.GetVal(hdr, "one", th, nil)).Is(IntVal(1))
@@ -252,7 +252,7 @@ func TestSimple(t *testing.T) {
 	if err != nil {
 		panic(err.Error())
 	}
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	fmt.Println("----------------")
 	fmt.Println(Format(tran, s))
 	fmt.Println("----------------")

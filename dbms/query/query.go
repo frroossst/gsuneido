@@ -7,12 +7,6 @@
 		Table
 		Nothing
 		ProjectNone
-		schemaTable
-			Tables
-			TablesLookup
-			Columns
-			Indexes
-			History
 		Query1
 			Extend
 			Project / Remove
@@ -38,6 +32,7 @@
 package query
 
 import (
+	"iter"
 	"math"
 	"sync/atomic"
 
@@ -112,10 +107,6 @@ type Query interface {
 	// else ""
 	Updateable() string
 
-	// SingleTable is used by TempIndex.
-	// It is true if the query Get returns a single record stored in the database
-	SingleTable() bool
-
 	// Indexes returns all the indexes.
 	// Unlike Keys, Indexes are physical access paths.
 	Indexes() [][]string
@@ -144,13 +135,13 @@ type Query interface {
 	// It does *not* clear any Select.
 	Rewind()
 
-	// Get returns the next or previous row, or nil if at end.
+	// Get returns the next or previous row, or an empty row if at end.
 	// It sticks at eof until Rewind.
 	// Rewind then Get Next returns the first row,
 	// Rewind then Get Prev returns the last row.
 	Get(th *Thread, dir Dir) Row
 
-	// Lookup returns the row matching the given key value, or nil if not found.
+	// Lookup returns the row matching the given key value, or an empty row if not found.
 	// It is valid (although not necessarily the most efficient)
 	// to implement Lookup with Select and Get (eg. [lookupViaSelectGet])
 	// in which case it should leave the select cleared.
@@ -234,15 +225,14 @@ type queryBase struct {
 	// header must be set by constructors and setApproach.
 	// setApproach is necessary because the sources may get reversed
 	// which affects the order of Fields
-	header    *Header
-	keys      [][]string
-	indexes   [][]string
-	fixed     Fixed
-	nNrows    opt.Int
-	pNrows    opt.Int
-	rowSiz    opt.Int
-	fast1     opt.Bool
-	singleTbl opt.Bool
+	header  *Header
+	keys    [][]string
+	indexes [][]string
+	fixed   Fixed
+	nNrows  opt.Int
+	pNrows  opt.Int
+	rowSiz  opt.Int
+	fast1   opt.Bool
 	cache
 	metrics
 }
@@ -288,10 +278,6 @@ func (q *queryBase) fastSingle() bool {
 	return q.fast1.Get()
 }
 
-func (q *queryBase) SingleTable() bool {
-	return q.singleTbl.Get()
-}
-
 // Updateable is overridden by Query1
 func (*queryBase) Updateable() string {
 	return ""
@@ -335,19 +321,18 @@ func (mode Mode) String() string {
 	}
 }
 
-type Cost = int
-
 type QueryTran interface {
 	GetSchema(table string) *schema.Schema
 	HasTable(table string) bool
+	CheckPerm(table string, action TablePerm)
 	GetInfo(table string) *meta.Info
 	GetAllInfo() []*meta.Info
-	GetAllSchema() []*meta.Schema
-	GetAllViews() []string
+	Schemas() iter.Seq[*meta.Schema]
+	Views() iter.Seq2[string, string]
 	GetView(string) string
 	GetStore() *stor.Stor
 	RangeFrac(table string, iIndex int, org, end string) float64
-	Lookup(table string, iIndex int, key string) *DbRec
+	Lookup(table string, iIndex int, key string) Record
 	Output(th *Thread, table string, rec Record)
 	GetIndexI(table string, iIndex int) *index.Overlay
 	GetRecord(off uint64) Record
@@ -356,6 +341,7 @@ type QueryTran interface {
 	IndexIter(table string, iIndex int) index.IndexIter
 	Num() int
 	BusyAdd(col string, weight int)
+	BusyAddScan(table string, index, cost int)
 	Stats() stats.Stats
 }
 
@@ -415,13 +401,6 @@ func setupIndex(q Query, mode Mode, t QueryTran, index []string) Query {
 	return q
 }
 
-// outOfOrder is added when we reverse sources.
-// This discourages reversing the order without a good reason
-// which makes tests and debugging easier.
-const outOfOrder = 10
-
-const impossible = Cost(math.MaxInt / 64) // allow for adding impossible's
-
 //-------------------------------------------------------------------
 
 func Optimize(q Query, mode Mode, req Require) (fixcost, varcost Cost) {
@@ -477,8 +456,18 @@ func optTempIndex(q Query, mode Mode, req Require) (
 		return indexedFixCost, indexedVarCost, indexedApp
 	}
 
-	best := optTempIndexBest(q, mode, req)
 	indexedCost := indexedFixCost + indexedVarCost
+	if indexedCost < impossible {
+		nrows, _ := q.Nrows()
+		// Omitting source and field costs gives a lower bound for every candidate.
+		f, v := ticost(0, q, nil, nrows, float64(req.frac), tiAllCost)
+		minCost := f + v + tiLookupCost(q, req)
+		if indexedCost <= minCost {
+			traceQO("indexed", indexedCost, "<= tempindex minimum", minCost)
+			return indexedFixCost, indexedVarCost, indexedApp
+		}
+	}
+	best := optTempIndexBest(q, mode, req)
 	if indexedCost <= best.cost() {
 		traceQO("indexed", indexedCost, "<=", best.cost())
 		return indexedFixCost, indexedVarCost, indexedApp
@@ -516,7 +505,7 @@ func optTempIndexBest(q Query, mode Mode, req Require) best[tiApproach] {
 	if u == ReqUnique {
 		noIdxOrder = tempIndexKey(q, req.cols)
 	}
-	optTI(&best, q, mode, NoneReq(req.frac), nrows, factorNone, noIdxOrder)
+	optTI(&best, q, mode, NoneReq(req.frac), nrows, tiNoneCost, noIdxOrder)
 
 	// source-order strategies (required + best prefix)
 	if u == ReqUnique {
@@ -535,15 +524,19 @@ func optTempIndexBest(q Query, mode Mode, req Require) best[tiApproach] {
 		optTempIndexFor(&best, q, mode, req, nrows, req.cols)
 	}
 
-	// for ReqUnique or ReqGroup with nseeks, add per-lookup cost on temp index
-	if u == ReqUnique || (u == ReqGroup && req.nseeks > 0) {
-		perLookup := Cost(400)
-		if q.SingleTable() {
-			perLookup = Cost(200)
-		}
-		best.varcost += Cost(req.nseeks) * perLookup
-	}
+	best.varcost += tiLookupCost(q, req)
 	return best
+}
+
+func tiLookupCost(q Query, req Require) Cost {
+	if req.use == ReqUnique || (req.use == ReqGroup && req.nseeks > 0) {
+		perLookup := tiMultiLookupCost
+		if len(q.Header().Fields) == 1 {
+			perLookup = tiSingleLookupCost
+		}
+		return Cost(req.nseeks) * perLookup
+	}
+	return 0
 }
 
 // tempIndexKey finds the smallest key (by unfixed count) that's covered by cols.
@@ -597,31 +590,32 @@ var ticostAdj = 0 // for tests, to discourage temp indexes
 // ordered/no sort). frac scales the per-row variable cost of the lookup.
 func ticost(srccost int, q Query, index []string, nrows int, frac float64,
 	factor int) (Cost, Cost) {
-	fixcost := srccost + ticostAdj + 1000 // ???
+	fixcost := srccost + ticostAdj + tiBaseCost
 	// prefer fewer fields; NewTempIndex drops fixed columns from the order,
 	// so count only the fields the actual TempIndex will have
-	fixcost += 100 * len(q.Fixed().RemoveFrom(index))
+	fixcost += tiFieldCost * len(q.Fixed().RemoveFrom(index))
 	if nrows > 0 {
 		fnrows := float64(nrows)
 		fixcost += factor * Cost(fnrows*math.Log(fnrows)) // empirical
 	}
-	varcost := Cost(frac * float64(nrows) * 100) // ???
-	if !q.SingleTable() {
-		varcost *= 2 // ???
+	readCost := tiMultiReadCost
+	if len(q.Header().Fields) == 1 {
+		readCost = tiSingleReadCost
 	}
+	varcost := Cost(frac * float64(nrows*readCost))
 	return fixcost, varcost
 }
 
 // optTempIndexFor evaluates the source-order strategies for building a
-// temp index on tiOrder: source = tiOrder (factorAll), or source = the
-// longest common prefix (factorPre).
+// temp index on tiOrder: source = tiOrder (tiAllStepCost),
+// or source = the longest common prefix (tiPreStepCost).
 func optTempIndexFor(best *best[tiApproach], q Query, mode Mode, req Require,
 	nrows int, tiOrder []string) {
 	// with required index
-	optTI(best, q, mode, OrderReq(tiOrder, req.frac), nrows, factorAll, tiOrder)
+	optTI(best, q, mode, OrderReq(tiOrder, req.frac), nrows, tiAllCost, tiOrder)
 	// with "best" index
 	if bestIndex := tempIndexBest(q, tiOrder); bestIndex != nil {
-		optTI(best, q, mode, OrderReq(bestIndex, req.frac), nrows, factorPre, tiOrder)
+		optTI(best, q, mode, OrderReq(bestIndex, req.frac), nrows, tiPreCost, tiOrder)
 	}
 }
 
@@ -644,10 +638,6 @@ func tempIndexBest(q Query, index []string) []string {
 	}
 	return bestIndex
 }
-
-const factorAll = 105  // ???
-const factorPre = 110  // ???
-const factorNone = 256 // ???
 
 // tiApproach is a special approach that is added by optTempIndex
 // to be used by SetApproach to insert a TempIndex when required
@@ -721,7 +711,7 @@ func lookupViaSelectGet(q Query, th *Thread, sels Sels) Row {
 func getNext1(q Query, th *Thread) Row {
 	// this does *not* need to loop because the index is unique
 	row := q.Get(th, Next)
-	dbg.Assert(func() bool { return row == nil || q.Get(th, Next) == nil })
+	dbg.Assert(func() bool { return row.Eof() || q.Get(th, Next).Eof() })
 	return row
 }
 
@@ -731,13 +721,13 @@ func lookup(q Query, sels Sels, th *Thread, st *SuTran) Row {
 }
 
 func lookupFilter(hdr *Header, row Row, sels Sels, th *Thread, st *SuTran) Row {
-	if row != nil {
+	if !row.Eof() {
 		rr := NewRowRec(row, hdr, th, st)
 		for _, sel := range sels {
 			x := rr.GetRawVal(sel.col)
 			assert.That(len(x) == 0 || x[0] != PackForward)
 			if x != sel.val {
-				return nil
+				return Row{}
 			}
 		}
 	}
@@ -789,10 +779,6 @@ func (q2 *Query2) SetTran(t QueryTran) {
 	q2.source2.SetTran(t)
 }
 
-func (q2 *Query2) SingleTable() bool {
-	return false // not single
-}
-
 func (*Query2) Output(*Thread, Record) {
 	panic("can't output to this query")
 }
@@ -827,7 +813,7 @@ func (q2 *Query2) Source2() Query {
 // 	vals := make([]Value, len(packed))
 // 	for i, p := range packed {
 // 		if p == ixkey.Max {
-// 			vals[i] = SuStr("<max>")
+// 			vals[i] = StrVal("<max>")
 // 		} else {
 // 			vals[i] = Unpack(p)
 // 		}

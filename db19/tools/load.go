@@ -17,7 +17,9 @@ import (
 	"github.com/apmckinlay/gsuneido/core"
 	. "github.com/apmckinlay/gsuneido/db19"
 	"github.com/apmckinlay/gsuneido/db19/index"
+	"github.com/apmckinlay/gsuneido/db19/index/btree"
 	"github.com/apmckinlay/gsuneido/db19/meta"
+	"github.com/apmckinlay/gsuneido/db19/meta/schema"
 	"github.com/apmckinlay/gsuneido/db19/stor"
 	"github.com/apmckinlay/gsuneido/dbms/query"
 	"github.com/apmckinlay/gsuneido/options"
@@ -36,7 +38,7 @@ type loadJob struct {
 	list  *slBuilder
 	ts    *meta.Schema
 	nrecs int
-	size  int64
+	size  int
 }
 
 // LoadDatabase imports a dumped database from a file.
@@ -143,6 +145,9 @@ func LoadDbTable(table, from, privateKey, passphrase string,
 
 func loadDbTable(table, from, privateKey, passphrase string,
 	db *Database) (n int, err error) {
+	if table == StatsTableName {
+		return 0, fmt.Errorf("can't modify system table: %s", table)
+	}
 	if db.IsCorrupted() {
 		return 0, fmt.Errorf("load not allowed when database is locked")
 	}
@@ -198,7 +203,7 @@ func tableSchema(db *Database, schem string) *meta.Schema {
 
 // loadTable1 reads the data
 func loadTable1(db *Database, r *bufio.Reader, schema string) (
-	nrows int, size int64, list *sortlist.Builder[uint64]) {
+	nrows int, size int, list *sortlist.Builder[uint64]) {
 	trace(schema)
 	if strings.HasPrefix(schema, "views ") {
 		return loadViews(db, r, schema), 0, nil
@@ -214,9 +219,8 @@ func loadTable1(db *Database, r *bufio.Reader, schema string) (
 // loadTable2 builds the indexes.
 // It is multi-threaded when loading an entire database
 func loadTable2(db *Database, ts *meta.Schema,
-	nrows int, size int64, list *slBuilder, overwrite bool) {
-	// dump ensures that index 0 is the physical sort order
-	indexes := buildIndexes(ts, list, db, nrows, 0)
+	nrows int, size int, list *slBuilder, overwrite bool) {
+	indexes := buildIndexes(ts, list, db, nrows)
 	ti := meta.NewInfo(ts.Table, indexes, nrows, size)
 	if overwrite {
 		db.OverwriteTable(ts, ti)
@@ -238,7 +242,7 @@ func readLinePrefixed(r *bufio.Reader, pre string) string {
 }
 
 func readRecords(in *bufio.Reader, store *stor.Stor, list *slBuilder) (
-	nrecs int, size int64) {
+	nrecs int, size int) {
 	intbuf := make([]byte, 4)
 	for { // each record
 		_, err := io.ReadFull(in, intbuf)
@@ -256,13 +260,13 @@ func readRecords(in *bufio.Reader, store *stor.Stor, list *slBuilder) (
 		cksum.Update(buf)
 		list.Add(off)
 		nrecs++
-		size += int64(n)
+		size += n
 	}
 	return nrecs, size
 }
 
 func buildIndexes(ts *meta.Schema, list *slBuilder, db *Database,
-	nrecs int, sortedBy int) []*index.Overlay {
+	nrecs int) []*index.Overlay {
 	i := -1
 	defer func() {
 		if e := recover(); e != nil {
@@ -275,42 +279,59 @@ func buildIndexes(ts *meta.Schema, list *slBuilder, db *Database,
 	}()
 	ts.SetupIndexes()
 	ov := make([]*index.Overlay, len(ts.Indexes))
-	// Process sortedBy first since the list starts in its order.
-	// Once we sort for another index, the original order is lost.
-	buildIndex := func(i int) {
+	// The list starts in index zero's order.
+	for i = range ts.Indexes {
 		ix := &ts.Indexes[i]
 		trace(ix)
-		if i != sortedBy || ix.Mode != 'k' {
-			list.Sort(MakeLess(db.Store, &ix.Ixspec))
+		less := MakeLess(db.Store, &ix.Ixspec)
+		if i != 0 {
+			list.Sort(less)
 		}
 		before := db.Store.Size()
-		bldr := db.BtreeBuilder()
-		iter := list.Iter()
-		n := 0
-		for off := iter(); off != 0; off = iter() {
-			if !bldr.Add(IndexKey(db.Store, &ix.Ixspec, off), off) {
-				panic("cannot build index: duplicate value: " +
-					ts.Table + " " + ix.String())
-			}
-			n++
+		bt := buildIndex(ts, ix, list, db, nrecs, i == 0 && ix.Mode != 'k')
+		if bt == nil {
+			// Non-key indexes include BestKey, which SetupIndexes may
+			// recompute differently from the source (e.g. if a key was added
+			// later), so the dump order may not match the new index entries.
+			// The partial btree is left as garbage (until compact).
+			list.Sort(less)
+			bt = buildIndex(ts, ix, list, db, nrecs, false)
 		}
-		bt := bldr.Finish()
 		if bt.TreeLevels() > 6 {
 			log.Println("ERROR: btree levels > 6 in", ts.Table, "nrecs", nrecs, "treeLevels", bt.TreeLevels(), "index", ts.Indexes[i].Columns)
 		}
 		ov[i] = index.OverlayFor(bt)
-		assert.That(n == nrecs)
 		trace("size", db.Store.Size()-before)
 	}
-	i = sortedBy // for error reporting
-	buildIndex(sortedBy)
-	for i = range ts.Indexes {
-		if i == sortedBy {
-			continue
-		}
-		buildIndex(i)
-	}
 	return ov
+}
+
+// buildIndex builds a btree from the list, which must be in index order.
+// If allowUnordered, it returns nil if the list is out of order.
+func buildIndex(ts *meta.Schema, ix *schema.Index, list *slBuilder,
+	db *Database, nrecs int, allowUnordered bool) (bt *btree.T) {
+	if allowUnordered {
+		defer func() {
+			if e := recover(); e != nil {
+				if e != btree.KeysOutOfOrder {
+					panic(e)
+				}
+				bt = nil
+			}
+		}()
+	}
+	bldr := db.BtreeBuilder()
+	iter := list.Iter()
+	n := 0
+	for off := iter(); off != 0; off = iter() {
+		if !bldr.Add(IndexKey(db.Store, &ix.Ixspec, off), off) {
+			panic("cannot build index: duplicate value: " +
+				ts.Table + " " + ix.String())
+		}
+		n++
+	}
+	assert.That(n == nrecs)
+	return bldr.Finish()
 }
 
 func loadViews(db *Database, in *bufio.Reader, schema string) int {

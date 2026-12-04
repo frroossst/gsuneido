@@ -9,6 +9,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"unsafe"
+
+	"github.com/apmckinlay/gsuneido/util/bit"
 )
 
 func LastIndex[E comparable](list []E, e E) int {
@@ -280,4 +282,31 @@ func Shuffle[E any](rnd *rand.Rand, list []E) {
 	rnd.Shuffle(len(list), func(i, j int) {
 		list[i], list[j] = list[j], list[i]
 	})
+}
+
+func Count[E comparable](list []E, e E) int {
+	n := 0
+	for _, x := range list {
+		if x == e {
+			n++
+		}
+	}
+	return n
+}
+
+// RandIndexFunc returns a random index of s where cond is true
+// or -1 if no such index exists.
+// It is not perfectly uniform but is good enough for things like fuzzing.
+func RandIndexFunc[T any](rnd *rand.Rand, s []T, cond func(T) bool) int {
+	if len(s) == 0 {
+		return -1
+	}
+	gen := bit.NewGen(rnd, uint64(len(s)))
+	for range len(s) {
+		i := int(gen.Next())
+		if cond(s[i]) {
+			return i
+		}
+	}
+	return -1
 }

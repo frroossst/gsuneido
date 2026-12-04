@@ -99,7 +99,7 @@ func editCodeTool(ctx context.Context, library, name, mode string, line, count i
 		return editCodeOutput{}, fmt.Errorf("invalid name: %s", name)
 	}
 
-	th := core.NewThread(core.MainThread)
+	th := toolThread(ctx)
 	defer th.Close()
 
 	if err := validateLibrary(th, library); err != nil {
@@ -107,16 +107,15 @@ func editCodeTool(ctx context.Context, library, name, mode string, line, count i
 	}
 
 	query := fmt.Sprintf("%s where group = -1 and name = %q", library, name)
-	rtran := th.Dbms().Transaction(false)
+	rtran := th.Dbms().Transaction(false, th.Perms())
 	rq := rtran.Query(query, nil)
 	hdr := rq.Header()
-	row, _ := rq.Get(th, core.Next)
-	if row == nil {
+	row, _, off := rq.Get(th, core.Next)
+	if row.Eof() {
 		rtran.Complete()
 		return editCodeOutput{}, fmt.Errorf("code not found for: %s in %s", name, library)
 	}
 
-	off := row[0].Off
 	st := core.NewSuTran(rtran, false)
 	vals := make(map[string]string, len(hdr.Fields[0]))
 	for _, f := range hdr.Fields[0] {
@@ -180,12 +179,12 @@ func editCodeTool(ctx context.Context, library, name, mode string, line, count i
 	}
 
 	if core.ToStr(core.Unpack(vals["lib_before_text"])) == "" {
-		vals["lib_before_text"] = core.PackValue(core.SuStr(oldText))
+		vals["lib_before_text"] = core.PackValue(core.StrVal(oldText))
 	}
-	vals["text"] = core.PackValue(core.SuStr(newText))
+	vals["text"] = core.PackValue(core.StrVal(newText))
 	vals["lib_modified"] = core.PackValue(core.Now())
 
-	utran := th.Dbms().Transaction(true)
+	utran := th.Dbms().Transaction(true, th.Perms())
 	newRec := buildRecord(hdr, vals)
 	utran.Update(th, library, off, newRec)
 	if conflict := utran.Complete(); conflict != "" {

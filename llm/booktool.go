@@ -31,7 +31,7 @@ var _ = addTool(toolSpec{
 			return nil, err
 		}
 		path := optionalString(args, "path")
-		return bookTool(book, path)
+		return bookTool(ctx, book, path)
 	},
 })
 
@@ -42,7 +42,7 @@ type readBookOutput struct {
 	Children []string `json:"children" jsonschema:"Child topic names at this path"`
 }
 
-func bookTool(book, path string) (readBookOutput, error) {
+func bookTool(ctx context.Context, book, path string) (readBookOutput, error) {
 	if !lexer.IsIdentifier(book) {
 		return readBookOutput{}, fmt.Errorf("invalid book name: %s", book)
 	}
@@ -59,9 +59,9 @@ func bookTool(book, path string) (readBookOutput, error) {
 			Children: []string{},
 		}, nil
 	}
-	th := core.NewThread(core.MainThread)
+	th := toolThread(ctx)
 	defer th.Close()
-	tran := th.Dbms().Transaction(false)
+	tran := th.Dbms().Transaction(false, th.Perms())
 	defer tran.Complete()
 	st := core.NewSuTran(tran, false)
 
@@ -96,8 +96,8 @@ func bookText(th *core.Thread, tran core.ITran, st *core.SuTran,
 		book, dir, name)
 	q := tran.Query(query, nil)
 	hdr := q.Header()
-	row, _ := q.Get(th, core.Next)
-	if row == nil {
+	row, _, _ := q.Get(th, core.Next)
+	if row.Eof() {
 		return "", nil
 	}
 	val := row.GetVal(hdr, "text", th, st)
@@ -123,7 +123,7 @@ func bookChildren(th *core.Thread, tran core.ITran, st *core.SuTran,
 		book, path)
 	q := tran.Query(query, nil)
 	hdr := q.Header()
-	for row, _ := q.Get(th, core.Next); row != nil; row, _ = q.Get(th, core.Next) {
+	for row, _, _ := q.Get(th, core.Next); !row.Eof(); row, _, _ = q.Get(th, core.Next) {
 		val := row.GetVal(hdr, "name", th, st)
 		if val == nil {
 			continue

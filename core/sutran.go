@@ -74,13 +74,13 @@ func (st *SuTran) Asof(val Value) Value {
 		if !ok {
 			panic("transaction.Asof requires a date")
 		}
-		asof = d.UnixMilli()
+		asof = int64(d.UnixMilli())
 	}
 	asof = st.itran.Asof(asof)
 	if asof == 0 {
 		return False
 	}
-	return SuDateFromUnixMilli(asof)
+	return SuDateFromUnixMilli(int(asof))
 }
 
 func (st *SuTran) Complete() {
@@ -106,7 +106,7 @@ func (st *SuTran) Delete(th *Thread, table string, off uint64) {
 	st.itran.Delete(th, table, off)
 }
 
-func (st *SuTran) GetRow(th *Thread, query Value, dir Dir) (Row, *Header, string) {
+func (st *SuTran) GetRow(th *Thread, query Value, dir Dir) (Row, *Header, string, uint64) {
 	st.ckActive()
 	return st.itran.Get(th, query, dir)
 }
@@ -122,9 +122,27 @@ func (st *SuTran) ReadCount() int {
 	return st.itran.ReadCount()
 }
 
+// TableInfo is only supported by local transactions.
+func (st *SuTran) TableInfo(table string) (nrows, size int) {
+	st.ckActive()
+	t, ok := st.itran.(interface {
+		TableInfo(string) (int, int)
+	})
+	if !ok {
+		panic("TableInfo requires a local transaction")
+	}
+	return t.TableInfo(table)
+}
+
 func (st *SuTran) Action(th *Thread, action string) int {
 	st.ckActive()
 	return st.itran.Action(th, action)
+}
+
+// SetPerms overrides the transaction's permissions
+// and returns the previous permissions.
+func (st *SuTran) SetPerms(perms *Perms) *Perms {
+	return st.itran.SetPerms(perms)
 }
 
 func (st *SuTran) Rollback() {

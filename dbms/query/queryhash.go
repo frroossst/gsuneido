@@ -99,14 +99,14 @@ func hashObject(p string) uint64 {
 
 func (qh *QueryHash) Result(details bool) Value {
 	if details {
-		return SuStr(fmt.Sprintln("nrows", qh.nrows, "hash", qh.hash,
+		return StrVal(fmt.Sprintln("nrows", qh.nrows, "hash", qh.hash,
 			"ncols", qh.ncols, "hash", qh.colsHash))
 	}
-	return IntVal(int(qh.hash))
+	return IntVal(qh.hash)
 }
 
 func queryHashAll(db *db19.Database, query string) {
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	q := ParseQuery(query, tran, nil)
 	q, _, _ = Setup(q, ReadMode, tran)
 	th := &Thread{}
@@ -120,7 +120,7 @@ func queryHashAll(db *db19.Database, query string) {
 
 	// fmt.Println("== Get ===")
 	h2 := NewQueryHasher(q.Header()).CheckDups()
-	for row := q.Get(th, Next); row != nil; row = q.Get(th, Next) {
+	for row := q.Get(th, Next); !row.Eof(); row = q.Get(th, Next) {
 		// fmt.Println(row)
 		h2.Row(row)
 	}

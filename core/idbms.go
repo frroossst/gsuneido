@@ -4,10 +4,17 @@
 package core
 
 // IDbms is the interface to the dbms package.
-// The two implementations, DbmsLocal and DbmsClient, are in the dbms package
+// The implementations are in the dbms package
+// (DbmsLocal, DbmsUnauth, DbmsClient, and muxSession)
 type IDbms interface {
-	// Admin executes a schema change (create, alter, drop)
-	Admin(string, *Sviews)
+	// New returns an IDbms suitable for a new thread based on this one.
+	// DbmsLocal and DbmsUnauth return themselves (safe to share).
+	// muxSession creates a new multiplexed session.
+	New() IDbms
+
+	// Admin executes a schema change (create, alter, drop).
+	// perms authorize the change; nil denies all.
+	Admin(string, *Sviews, *Perms)
 
 	// Auth authorizes the connection with the server
 	Auth(*Thread, Value) bool
@@ -16,14 +23,15 @@ type IDbms interface {
 	// It returns "" or an error message.
 	Check(full bool) string
 
-	// Close ends a dbms connection
-	Close()
+	// CloseConn ends a dbms connection
+	CloseConn()
 
 	// Connections returns a list of the current server connections
 	Connections() Value
 
-	// Cursor is like a query but independent of any one transaction
-	Cursor(query string, sv *Sviews) ICursor
+	// Cursor is like a query but independent of any one transaction.
+	// perms authorize the transaction used to plan it; nil denies all.
+	Cursor(query string, sv *Sviews, perms *Perms) ICursor
 
 	// Cursors returns the current number of cursors
 	Cursors() int
@@ -39,7 +47,7 @@ type IDbms interface {
 
 	// Get returns a single record, for Query1 (dir = One),
 	// QueryFirst (dir = Next), or QueryLast (dir = Prev)
-	Get(th *Thread, query Value, dir Dir) (Row, *Header, string)
+	Get(th *Thread, query Value, dir Dir) (Row, *Header, string, uint64)
 
 	// Info returns an object containing database information
 	Info() Value
@@ -70,8 +78,9 @@ type IDbms interface {
 	// Timestamp returns a guaranteed unique date/time
 	Timestamp() SuDate
 
-	// Transaction starts a transaction
-	Transaction(update bool) ITran
+	// Transaction starts a transaction.
+	// perms authorize actions through the transaction; nil denies all.
+	Transaction(update bool, perms *Perms) ITran
 
 	// Transactions returns a list of the outstanding transactions
 	Transactions() *SuObject
@@ -99,7 +108,7 @@ type ITran interface {
 
 	// Get returns a single record, for Query1 (dir = One),
 	// QueryFirst (dir = Next), or QueryLast (dir = Prev)
-	Get(th *Thread, query Value, dir Dir) (Row, *Header, string)
+	Get(th *Thread, query Value, dir Dir) (Row, *Header, string, uint64)
 
 	// Query starts a query
 	Query(query string, sv *Sviews) IQuery
@@ -121,6 +130,10 @@ type ITran interface {
 	// and returns the date-time for the transaction,
 	// with the date-times as unix milli
 	Asof(int64) int64
+
+	// SetPerms overrides the transaction's permissions
+	// and returns the previous permissions.
+	SetPerms(perms *Perms) *Perms
 
 	Num() int
 }
@@ -166,8 +179,8 @@ type IQuery interface {
 	IQueryCursor
 
 	// Get returns the next or previous row from a query
-	// and its table if the query is updateable
-	Get(th *Thread, dir Dir) (Row, string)
+	// and its table and offset if the query is updateable
+	Get(th *Thread, dir Dir) (Row, string, uint64)
 
 	// Output outputs a record to a query
 	Output(th *Thread, rec Record)
@@ -178,8 +191,8 @@ type ICursor interface {
 	IQueryCursor
 
 	// Get returns the next or previous row from a cursor
-	// and its table if the query is updateable
-	Get(th *Thread, tran ITran, dir Dir) (Row, string)
+	// and its table and offset if the query is updateable
+	Get(th *Thread, tran ITran, dir Dir) (Row, string, uint64)
 }
 
 type IQueryCursor interface {

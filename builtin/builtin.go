@@ -4,11 +4,12 @@
 package builtin
 
 import (
-	"golang.org/x/exp/maps"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+
+	"golang.org/x/exp/maps"
 
 	"github.com/apmckinlay/gsuneido/compile"
 	. "github.com/apmckinlay/gsuneido/core"
@@ -55,6 +56,11 @@ func builtinVal(name string, f any, p string) Value {
 		return &SuBuiltin7{Fn: f, BuiltinParams: BuiltinParams{ParamSpec: ps}}
 	case func(th *Thread, args []Value) Value:
 		return &SuBuiltin{Fn: f, BuiltinParams: BuiltinParams{ParamSpec: ps}}
+	case func(th *Thread, this Value) Value:
+		assert.That(ps.Nparams == 0)
+		return &SuBuiltinMethod{Fn: func(th *Thread, this Value, _ []Value) Value {
+			return f(th, this)
+		}, BuiltinParams: BuiltinParams{ParamSpec: ps}}
 	case func(th *Thread, as *ArgSpec, args []Value) Value:
 		// params are just for documentation
 		return &SuBuiltinRaw{Fn: f, BuiltinParams: BuiltinParams{ParamSpec: ps}}
@@ -160,7 +166,7 @@ func params(s string) ParamSpec {
 	s = strings.ReplaceAll(s, "nil", "'nil'")
 	fn := compile.Constant("function " + s + " {}").(*SuFunc)
 	for i := range int(fn.ParamSpec.Ndefaults) {
-		if fn.Values[i].Equal(SuStr("nil")) {
+		if fn.Values[i].Equal(StrVal("nil")) {
 			fn.Values[i] = nil
 		}
 	}

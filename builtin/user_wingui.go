@@ -342,12 +342,12 @@ func BeginPaint(a, b Value) Value {
 	rtn, _, _ := syscall.SyscallN(beginPaint,
 		intArg(a),
 		uintptr(unsafe.Pointer(ps)))
-	b.Put(nil, SuStr("hdc"), IntVal(int(ps.hdc)))
-	b.Put(nil, SuStr("fErase"), SuBool(ps.fErase != 0))
-	b.Put(nil, SuStr("rcPaint"),
-		fromRect(&ps.rcPaint, b.Get(nil, SuStr("rcPaint"))))
-	b.Put(nil, SuStr("fRestore"), SuBool(ps.fRestore != 0))
-	b.Put(nil, SuStr("fIncUpdate"), SuBool(ps.fIncUpdate != 0))
+	b.Put(nil, StrVal("hdc"), IntVal(ps.hdc))
+	b.Put(nil, StrVal("fErase"), SuBool(ps.fErase != 0))
+	b.Put(nil, StrVal("rcPaint"),
+		fromRect(&ps.rcPaint, b.Get(nil, StrVal("rcPaint"))))
+	b.Put(nil, StrVal("fRestore"), SuBool(ps.fRestore != 0))
+	b.Put(nil, StrVal("fIncUpdate"), SuBool(ps.fIncUpdate != 0))
 	return intRet(rtn)
 }
 
@@ -397,25 +397,19 @@ var _ = builtin(CreateAcceleratorTable, "(accels, unused = 0) :number")
 
 func CreateAcceleratorTable(a, _ Value) Value {
 	var accels []stAccel
-	if s, ok := a.ToStr(); ok { // DEPRECATED
-		assert.That(len(s)%int(nAccel) == 0)
-		n := len(s) / int(nAccel)
-		assert.That(n != 0)
-		accels = make([]stAccel, n)
-		copy(unsafe.Slice((*byte)(unsafe.Pointer(&accels[0])), len(s)), s)
-	} else if ob, ok := a.ToContainer(); ok {
-		n := ob.ListSize()
-		accels = make([]stAccel, n)
-		for i := range n {
-			x := ob.ListGet(i)
-			accels[i] = stAccel{
-				fVirt: byte(getInt(x, "fVirt")),
-				key:   int16(getInt(x, "key")),
-				cmd:   int16(getInt(x, "cmd")),
-			}
-		}
-	} else {
+	ob, ok := a.ToContainer()
+	if !ok {
 		panic("CreateAcceleratorTable: invalid argument")
+	}
+	n := ob.ListSize()
+	accels = make([]stAccel, n)
+	for i := range n {
+		x := ob.ListGet(i)
+		accels[i] = stAccel{
+			fVirt: byte(getInt(x, "fVirt")),
+			key:   int16(getInt(x, "key")),
+			cmd:   int16(getInt(x, "cmd")),
+		}
 	}
 	rtn, _, err := syscall.SyscallN(createAcceleratorTable,
 		uintptr(unsafe.Pointer(&accels[0])),
@@ -541,9 +535,9 @@ func GetMonitorInfoApi(a, b Value) Value {
 	rtn, _, _ := syscall.SyscallN(getMonitorInfo,
 		intArg(a),
 		uintptr(unsafe.Pointer(&mi)))
-	b.Put(nil, SuStr("rcMonitor"), fromRect(&mi.rcMonitor, nil))
-	b.Put(nil, SuStr("rcWork"), fromRect(&mi.rcWork, nil))
-	b.Put(nil, SuStr("dwFlags"), IntVal(int(mi.dwFlags)))
+	b.Put(nil, StrVal("rcMonitor"), fromRect(&mi.rcMonitor, nil))
+	b.Put(nil, StrVal("rcWork"), fromRect(&mi.rcWork, nil))
+	b.Put(nil, StrVal("dwFlags"), IntVal(mi.dwFlags))
 	return boolRet(rtn)
 }
 
@@ -565,11 +559,11 @@ func GetScrollInfo(a, b, c Value) Value {
 		intArg(a),
 		intArg(b),
 		uintptr(unsafe.Pointer(&si)))
-	c.Put(nil, SuStr("nMin"), IntVal(int(si.nMin)))
-	c.Put(nil, SuStr("nMax"), IntVal(int(si.nMax)))
-	c.Put(nil, SuStr("nPage"), IntVal(int(si.nPage)))
-	c.Put(nil, SuStr("nPos"), IntVal(int(si.nPos)))
-	c.Put(nil, SuStr("nTrackPos"), IntVal(int(si.nTrackPos)))
+	c.Put(nil, StrVal("nMin"), IntVal(si.nMin))
+	c.Put(nil, StrVal("nMax"), IntVal(si.nMax))
+	c.Put(nil, StrVal("nPage"), IntVal(si.nPage))
+	c.Put(nil, StrVal("nPos"), IntVal(si.nPos))
+	c.Put(nil, StrVal("nTrackPos"), IntVal(si.nTrackPos))
 	return boolRet(rtn)
 }
 
@@ -635,11 +629,11 @@ func GetWindowPlacement(a, b Value) Value {
 	rtn, _, _ := syscall.SyscallN(getWindowPlacement,
 		intArg(a),
 		uintptr(unsafe.Pointer(&wp)))
-	b.Put(nil, SuStr("flags"), IntVal(int(wp.flags)))
-	b.Put(nil, SuStr("showCmd"), IntVal(int(wp.showCmd)))
-	b.Put(nil, SuStr("ptMinPosition"), fromPoint(&wp.ptMinPosition, nil))
-	b.Put(nil, SuStr("ptMaxPosition"), fromPoint(&wp.ptMaxPosition, nil))
-	b.Put(nil, SuStr("rcNormalPosition"),
+	b.Put(nil, StrVal("flags"), IntVal(wp.flags))
+	b.Put(nil, StrVal("showCmd"), IntVal(wp.showCmd))
+	b.Put(nil, StrVal("ptMinPosition"), fromPoint(&wp.ptMinPosition, nil))
+	b.Put(nil, StrVal("ptMaxPosition"), fromPoint(&wp.ptMaxPosition, nil))
+	b.Put(nil, StrVal("rcNormalPosition"),
 		fromRect(&wp.rcNormalPosition, nil))
 	return boolRet(rtn)
 }
@@ -768,7 +762,7 @@ func GetMenuItemInfoText(a, b Value) Value {
 	if rtn == 0 {
 		return False
 	}
-	return SuStr(string(buf[:n-1])) // -1 to omit nul terminator
+	return StrVal(string(buf[:n-1])) // -1 to omit nul terminator
 }
 
 // dll User32:SetMenuItemInfo(pointer hMenu, long uItem, long fByPosition,
@@ -1088,7 +1082,7 @@ func SPI_GetFocusBorderHeight() Value {
 		0,
 		uintptr(unsafe.Pointer(&p)),
 		0)
-	return IntVal(int(p))
+	return IntVal(p)
 }
 
 var _ = builtin(SPI_GetWheelScrollLines, "() :number")
@@ -1101,7 +1095,7 @@ func SPI_GetWheelScrollLines() Value {
 		0,
 		uintptr(unsafe.Pointer(&p)),
 		0)
-	return IntVal(int(p))
+	return IntVal(p)
 }
 
 var _ = builtin(SPI_GetWorkArea, "() :object")
@@ -1170,7 +1164,7 @@ func DefWindowProc(a, b, c, d Value) Value {
 var _ = builtin(GetDefWindowProc, "() :number")
 
 func GetDefWindowProc() Value {
-	return IntVal(int(defWindowProc))
+	return IntVal(defWindowProc)
 }
 
 // dll User32:GetKeyState(long key) short
@@ -1750,8 +1744,8 @@ func ClientToScreen(a, b Value) Value {
 	rtn, _, _ := syscall.SyscallN(clientToScreen,
 		intArg(a),
 		uintptr(unsafe.Pointer(pt)))
-	b.Put(nil, SuStr1("x"), IntVal(int(pt.x)))
-	b.Put(nil, SuStr1("y"), IntVal(int(pt.y)))
+	b.Put(nil, StrVal("x"), IntVal(pt.x))
+	b.Put(nil, StrVal("y"), IntVal(pt.y))
 	return boolRet(rtn)
 }
 
@@ -1829,8 +1823,8 @@ func DrawTextExOut(a, b, c, d, e Value) Value {
 		uintptr(unsafe.Pointer(drawTextParams(e))))
 	fromRect(r, c)
 	ob := &SuObject{}
-	ob.Put(nil, SuStr("text"), bufZstr(buf))
-	ob.Put(nil, SuStr("result"), intRet(rtn))
+	ob.Put(nil, StrVal("text"), bufZstr(buf))
+	ob.Put(nil, StrVal("result"), intRet(rtn))
 	return ob
 }
 
@@ -1992,7 +1986,7 @@ func GetWindowThreadProcessId(a, b Value) Value {
 	rtn, _, _ := syscall.SyscallN(getWindowThreadProcessId,
 		intArg(a),
 		uintptr(unsafe.Pointer(&pid)))
-	b.Put(nil, SuStr1("x"), IntVal(int(pid)))
+	b.Put(nil, StrVal("x"), IntVal(pid))
 	return boolRet(rtn)
 }
 

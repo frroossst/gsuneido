@@ -66,7 +66,7 @@ func createCodeTool(ctx context.Context, library, path, name, code string) (resu
 	}
 	path = normalizeFolderPath(path)
 
-	th := core.NewThread(core.MainThread)
+	th := toolThread(ctx)
 	defer th.Close()
 
 	if err := validateLibrary(th, library); err != nil {
@@ -83,11 +83,11 @@ func createCodeTool(ctx context.Context, library, path, name, code string) (resu
 
 	// Check if definition already exists (active or soft-deleted)
 	query := fmt.Sprintf("%s where (group = -1 or group = -2) and name = %q", library, name)
-	rtran := th.Dbms().Transaction(false)
+	rtran := th.Dbms().Transaction(false, th.Perms())
 	rq := rtran.Query(query, nil)
 	hdr := rq.Header()
-	row, _ := rq.Get(th, core.Next)
-	if row != nil {
+	row, _, off := rq.Get(th, core.Next)
+	if !row.Eof() {
 		st := core.NewSuTran(rtran, false)
 		groupVal := row.GetVal(hdr, "group", th, st)
 		group, _ := groupVal.IfInt()
@@ -96,7 +96,6 @@ func createCodeTool(ctx context.Context, library, path, name, code string) (resu
 			return createCodeOutput{}, fmt.Errorf("definition already exists: %s", name)
 		}
 		// Soft-deleted: restore by updating in place (like edit)
-		off := row[0].Off
 		vals := make(map[string]string, len(hdr.Fields[0]))
 		for _, f := range hdr.Fields[0] {
 			vals[f] = row.GetRawVal(hdr, f, th, st)
@@ -108,16 +107,16 @@ func createCodeTool(ctx context.Context, library, path, name, code string) (resu
 			return createCodeOutput{}, err
 		}
 
-		vals["group"] = core.PackValue(core.SuInt(-1))
-		vals["text"] = core.PackValue(core.SuStr(code))
+		vals["group"] = core.PackValue(core.SuInt16(-1))
+		vals["text"] = core.PackValue(core.StrVal(code))
 		vals["lib_modified"] = core.PackValue(core.Now())
 		if slices.Contains(hdr.Fields[0], "lib_before_text") {
 			if v := vals["lib_before_text"]; v == "" {
-				vals["lib_before_text"] = core.PackValue(core.SuStr(oldText))
+				vals["lib_before_text"] = core.PackValue(core.StrVal(oldText))
 			}
 		}
 
-		utran := th.Dbms().Transaction(true)
+		utran := th.Dbms().Transaction(true, th.Perms())
 		newRec := buildRecord(hdr, vals)
 		utran.Update(th, library, off, newRec)
 		if conflict := utran.Complete(); conflict != "" {
@@ -145,17 +144,17 @@ func createCodeTool(ctx context.Context, library, path, name, code string) (resu
 	now := core.Now()
 
 	// Get max num to assign a unique num to the new record
-	utran := th.Dbms().Transaction(true)
+	utran := th.Dbms().Transaction(true, th.Perms())
 	maxNum := maxLibNum(th, utran, library)
 	iq := utran.Query(library, nil)
 	ihdr := iq.Header()
 	rec := buildRecord(ihdr, map[string]string{
-		"name":         core.PackValue(core.SuStr(name)),
-		"text":         core.PackValue(core.SuStr(code)),
+		"name":         core.PackValue(core.StrVal(name)),
+		"text":         core.PackValue(core.StrVal(code)),
 		"lib_modified": core.PackValue(now),
-		"group":        core.PackValue(core.SuInt(-1)),
-		"num":          core.PackValue(core.SuInt(maxNum + 1)),
-		"parent":       core.PackValue(core.SuInt(parent)),
+		"group":        core.PackValue(core.SuInt16(-1)),
+		"num":          core.PackValue(core.IntVal(maxNum + 1)),
+		"parent":       core.PackValue(core.IntVal(parent)),
 	})
 	iq.Output(th, rec)
 	if conflict := utran.Complete(); conflict != "" {
@@ -175,7 +174,7 @@ func ensurePathParent(th *core.Thread, library, path string) (int, error) {
 		return 0, nil
 	}
 
-	utran := th.Dbms().Transaction(true)
+	utran := th.Dbms().Transaction(true, th.Perms())
 	parent := 0
 	nextNum := maxLibNum(th, utran, library) + 1
 
@@ -200,7 +199,7 @@ func ensurePathParent(th *core.Thread, library, path string) (int, error) {
 		iq := utran.Query(library, nil)
 		ihdr := iq.Header()
 		rec := buildRecord(ihdr, map[string]string{
-			"name":         core.PackValue(core.SuStr(segment)),
+			"name":         core.PackValue(core.StrVal(segment)),
 			"lib_modified": core.PackValue(core.Now()),
 			"group":        core.PackValue(core.IntVal(parent)),
 			"num":          core.PackValue(core.IntVal(nextNum)),
@@ -218,11 +217,11 @@ func ensurePathParent(th *core.Thread, library, path string) (int, error) {
 }
 
 func lookupFolder(th *core.Thread, tran core.ITran, library string, parent int, name string) (int, bool, bool, error) {
-	folderArgs := core.SuObjectOf(core.SuStr(library))
-	folderArgs.Set(core.SuStr("group"), core.IntVal(parent))
-	folderArgs.Set(core.SuStr("name"), core.SuStr(name))
-	row, hdr, _ := tran.Get(th, folderArgs, core.Only)
-	if row != nil {
+	folderArgs := core.SuObjectOf(core.StrVal(library))
+	folderArgs.Set(core.StrVal("group"), core.IntVal(parent))
+	folderArgs.Set(core.StrVal("name"), core.StrVal(name))
+	row, hdr, _, _ := tran.Get(th, folderArgs, core.Only)
+	if !row.Eof() {
 		num, err := intValue(row.GetVal(hdr, "num", th, nil), "num")
 		if err != nil {
 			return 0, false, false, err
@@ -230,12 +229,12 @@ func lookupFolder(th *core.Thread, tran core.ITran, library string, parent int, 
 		return num, true, false, nil
 	}
 
-	leafArgs := core.SuObjectOf(core.SuStr(library))
-	leafArgs.Set(core.SuStr("group"), core.IntVal(-1))
-	leafArgs.Set(core.SuStr("parent"), core.IntVal(parent))
-	leafArgs.Set(core.SuStr("name"), core.SuStr(name))
-	leaf, _, _ := tran.Get(th, leafArgs, core.Only)
-	return 0, false, leaf != nil, nil
+	leafArgs := core.SuObjectOf(core.StrVal(library))
+	leafArgs.Set(core.StrVal("group"), core.IntVal(-1))
+	leafArgs.Set(core.StrVal("parent"), core.IntVal(parent))
+	leafArgs.Set(core.StrVal("name"), core.StrVal(name))
+	leaf, _, _, _ := tran.Get(th, leafArgs, core.Only)
+	return 0, false, !leaf.Eof(), nil
 }
 
 // maxLibNum returns the maximum num value in the library, or 0 if none.
@@ -243,8 +242,8 @@ func maxLibNum(th *core.Thread, tran core.ITran, library string) int {
 	q := tran.Query(library+" summarize max num", nil)
 	hdr := q.Header()
 	st := core.NewSuTran(tran, false)
-	row, _ := q.Get(th, core.Next)
-	if row == nil {
+	row, _, _ := q.Get(th, core.Next)
+	if row.Eof() {
 		return 0
 	}
 	v := row.GetVal(hdr, "max_num", th, st)

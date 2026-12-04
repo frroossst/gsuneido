@@ -24,8 +24,8 @@ func TestCosting_Table(t *testing.T) {
 		q.SetTran(ft.rt)
 		iterate(q)
 		tbl := q.(*Table)
-		actualCost := Cost(tbl.ngets) * rowCost(tbl.index)
-		assert.This(fixcost + varcost).Is(actualCost)
+		assert.This(tbl.ngets).Is(tbl.info.Nrows)
+		assert.This(fixcost + varcost).Is(tableCost(tbl))
 		ft.db.Close()
 	}
 }
@@ -38,8 +38,7 @@ func TestCosting_Times(t *testing.T) {
 		q, fixcost, varcost := costingSetup(q, ft)
 		tbl1 := q.(*Times).source1.(*Table)
 		tbl2 := q.(*Times).source2.(*Table)
-		actualCost := Cost(tbl1.ngets)*rowCost(tbl1.index) +
-			Cost(tbl2.ngets)*rowCost(tbl2.index)
+		actualCost := tableCost(tbl1) + tableCost(tbl2)
 		if tbl1 != src1 { // reversed
 			actualCost += outOfOrder
 		}
@@ -55,7 +54,7 @@ func TestCosting_Project(t *testing.T) {
 		q, fixcost, varcost := costingSetup(q, ft)
 		proj := q.(*Project)
 		tbl := proj.source.(*Table)
-		actualCost := Cost(tbl.ngets) * rowCost(tbl.index)
+		actualCost := tableCost(tbl)
 		if proj.strat == projMap {
 			actualCost += Cost(tbl.ngets * 20)
 		}
@@ -74,9 +73,9 @@ func fuzzProjectForCosting(ft *FT) Query {
 		// truncate to make len(data) divisible by projDupDiv
 		b.data = b.data[:len(b.data)-len(b.data)%projGrpDiv]
 
-		projCols := randomProjectCols(ft.rnd, b.columns, b.indexes, b.ruleDeps)
+		projCols := randomProjectCols(ft.rnd, b.columns(), b.indexes, b.ruleDeps)
 
-		if set.Equal(projCols, b.columns) {
+		if set.Equal(projCols, b.columns()) {
 			continue // Transform would eliminate
 		}
 
@@ -92,7 +91,7 @@ func fuzzProjectForCosting(ft *FT) Query {
 			}
 			projIdxs := make([]int, len(projCols))
 			for i, col := range projCols {
-				projIdxs[i] = b.colIndex[col]
+				projIdxs[i] = b.fldIndex(col)
 			}
 			for ri := range b.data {
 				g := ri / projGrpDiv
@@ -158,11 +157,11 @@ func TestCosting_Summarize(t *testing.T) {
 		case sumTbl:
 			actualCost = 1
 		case sumSeq:
-			actualCost = Cost(tbl.ngets) * rowCost(tbl.index)
+			actualCost = tableCost(tbl)
 		case sumIdx:
-			actualCost = rowCost(tbl.index)
+			actualCost = tableCost(tbl)
 		case sumMap:
-			actualCost = Cost(tbl.ngets)*rowCost(tbl.index) + Cost(tbl.ngets)*20
+			actualCost = tableCost(tbl) + Cost(tbl.ngets)*20
 		}
 		diff := fixcost + varcost - actualCost
 		if diff < -1 || diff > 1 {
@@ -175,7 +174,7 @@ func TestCosting_Summarize(t *testing.T) {
 func fuzzSummarizeForCosting(ft *FT) Query {
 	for { // loop is so we can reject unusable and restart
 		b := ft.newFT().Sizes(ftMaxRows, 1, ftMaxIndexes).NoEmptyKey().construct()
-		if len(b.columns) == 0 {
+		if len(b.columns()) == 0 {
 			continue
 		}
 
@@ -189,7 +188,7 @@ func fuzzSummarizeForCosting(ft *FT) Query {
 			if len(b.indexes) > 0 && ft.rnd.IntN(2) == 0 {
 				col = random(b.indexes, ft.rnd)[0]
 			} else {
-				col = random(b.columns, ft.rnd)
+				col = random(b.columns(), ft.rnd)
 			}
 			op := "min"
 			if ft.rnd.IntN(2) == 0 {
@@ -199,7 +198,7 @@ func fuzzSummarizeForCosting(ft *FT) Query {
 				[]string{""}, []string{op}, []string{col})
 
 		case 2: // sumSeq with no by: total or average
-			col := random(b.columns, ft.rnd)
+			col := random(b.columns(), ft.rnd)
 			op := "total"
 			if ft.rnd.IntN(2) == 0 {
 				op = "average"
@@ -245,7 +244,7 @@ func fuzzSummarizeForCosting(ft *FT) Query {
 				[]string{""}, []string{"count"}, []string{""})
 
 		case 4: // sumMap: by not an index prefix and not a key
-			col := random(b.columns, ft.rnd)
+			col := random(b.columns(), ft.rnd)
 			by := []string{col}
 			isIdxPrefix := false
 			for _, idx := range b.indexes {
@@ -272,7 +271,7 @@ func fuzzSummarizeForCosting(ft *FT) Query {
 			if len(b.data) == 0 {
 				continue
 			}
-			ci := b.colIndex[col]
+			ci := b.fldIndex(col)
 			for ri := range b.data {
 				g := ri / sumGrpDiv
 				b.data[ri][ci] = col + "_" + strconv.Itoa(g)
@@ -291,13 +290,21 @@ func costingSetup(q Query, ft *FT) (Query, Cost, Cost) {
 	return q, fixcost, varcost
 }
 
-// rowCost matches the per-get cost used by Table.costFor
-func rowCost(index []string) Cost {
-	return tableFast + Cost(len(index))*colsBias
+func tableCost(tbl *Table) Cost {
+	if tbl.info.Nrows == 0 {
+		return 0
+	}
+	isPhysicalOrder := slices.Equal(tbl.index, tbl.indexes[0])
+	// costFor gives the cost of one full iteration; scale by the number of
+	// times the table was actually iterated (ngets / Nrows), matching the
+	// way the cost model scales by the requirement fraction.
+	perIter := scanCost(tbl.info.Nrows, tbl.info.Size, isPhysicalOrder) +
+		tbl.info.Nrows*len(tbl.index)*tableColCost
+	return int(tbl.ngets) * perIter / tbl.info.Nrows
 }
 
 func iterate(q Query) {
 	th := &Thread{}
-	for row := q.Get(th, Next); row != nil; row = q.Get(th, Next) {
+	for row := q.Get(th, Next); !row.Eof(); row = q.Get(th, Next) {
 	}
 }

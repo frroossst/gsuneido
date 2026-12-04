@@ -33,7 +33,7 @@ var _ = addTool(toolSpec{
 		if err != nil {
 			return nil, err
 		}
-		return codeFoldersTool(library, path)
+		return codeFoldersTool(ctx, library, path)
 	},
 })
 
@@ -45,13 +45,13 @@ type codeFoldersOutput struct {
 
 const codeFolderLimit = 400
 
-func codeFoldersTool(library, path string) (codeFoldersOutput, error) {
-	th := core.NewThread(core.MainThread)
+func codeFoldersTool(ctx context.Context, library, path string) (codeFoldersOutput, error) {
+	th := toolThread(ctx)
 	defer th.Close()
 	if err := validateLibrary(th, library); err != nil {
 		return codeFoldersOutput{}, err
 	}
-	tran := th.Dbms().Transaction(false)
+	tran := th.Dbms().Transaction(false, th.Perms())
 	defer tran.Complete()
 	st := core.NewSuTran(tran, false)
 
@@ -98,17 +98,17 @@ func resolveFolderParent(th *core.Thread, tran core.ITran, library, path string)
 }
 
 func folderNum(th *core.Thread, tran core.ITran, library string, parent int, name string) (int, error) {
-	folderArgs := core.SuObjectOf(core.SuStr(library))
-	folderArgs.Set(core.SuStr("group"), core.IntVal(parent))
-	folderArgs.Set(core.SuStr("name"), core.SuStr(name))
-	row, hdr, _ := tran.Get(th, folderArgs, core.Only)
-	if row == nil {
-		leafArgs := core.SuObjectOf(core.SuStr(library))
-		leafArgs.Set(core.SuStr("group"), core.IntVal(-1))
-		leafArgs.Set(core.SuStr("parent"), core.IntVal(parent))
-		leafArgs.Set(core.SuStr("name"), core.SuStr(name))
-		leaf, _, _ := tran.Get(th, leafArgs, core.Only)
-		if leaf != nil {
+	folderArgs := core.SuObjectOf(core.StrVal(library))
+	folderArgs.Set(core.StrVal("group"), core.IntVal(parent))
+	folderArgs.Set(core.StrVal("name"), core.StrVal(name))
+	row, hdr, _, _ := tran.Get(th, folderArgs, core.Only)
+	if row.Eof() {
+		leafArgs := core.SuObjectOf(core.StrVal(library))
+		leafArgs.Set(core.StrVal("group"), core.IntVal(-1))
+		leafArgs.Set(core.StrVal("parent"), core.IntVal(parent))
+		leafArgs.Set(core.StrVal("name"), core.StrVal(name))
+		leaf, _, _, _ := tran.Get(th, leafArgs, core.Only)
+		if !leaf.Eof() {
 			return 0, fmt.Errorf("path segment is not a folder: %s", name)
 		}
 		return 0, fmt.Errorf("path not found: %s", name)
@@ -130,7 +130,7 @@ func codeFolderChildren(th *core.Thread, tran core.ITran, st *core.SuTran, libra
 	query := fmt.Sprintf("%s where parent = %d and group >= -1 sort name", library, parent)
 	q := tran.Query(query, nil)
 	hdr := q.Header()
-	for row, _ := q.Get(th, core.Next); row != nil; row, _ = q.Get(th, core.Next) {
+	for row, _, _ := q.Get(th, core.Next); !row.Eof(); row, _, _ = q.Get(th, core.Next) {
 		if len(children) >= codeFolderLimit {
 			children = append(children, "...")
 			break

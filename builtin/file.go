@@ -188,7 +188,7 @@ func file_Read(this, arg Value) Value {
 	if err != nil {
 		panic("File: Read: " + err.Error())
 	}
-	return SuStr(hacks.BStoS(buf))
+	return StrVal(hacks.BStoS(buf))
 }
 
 var _ = method(file_CopyTo, "(dest, nbytes = false) :number")
@@ -218,7 +218,7 @@ func file_Seek(this, arg1, arg2 Value) Value {
 		panic("File: Seek: invalid with mode 'a'")
 	}
 	sf.reset()
-	offset := ToInt64(arg1)
+	offset := int64(ToInt(arg1))
 	switch ToStr(arg2) {
 	case "set":
 		//
@@ -244,7 +244,7 @@ func file_Size(this Value) Value {
 	if sf.w != nil {
 		sf.w.Flush()
 	}
-	return Int64Val(sf.size())
+	return IntVal(sf.size())
 }
 
 var _ = method(file_Tell, "() :number")
@@ -256,9 +256,9 @@ func file_Tell(this Value) Value {
 		if err != nil {
 			panic("File: " + err.Error())
 		}
-		return Int64Val(off)
+		return IntVal(off)
 	}
-	return Int64Val(sf.tell)
+	return IntVal(sf.tell)
 }
 
 var _ = method(file_Write, "(string) :string")
@@ -318,6 +318,19 @@ func Readline(rdr io.Reader, errPrefix string) Value {
 }
 
 func readline(rdr io.Reader, errPrefix string) (Value, int) {
+	s, nr, err := readLineBytes(rdr, MaxLine)
+	if err == io.EOF && nr == 0 {
+		return False, nr
+	}
+	if err != nil && err != io.EOF {
+		panic(errPrefix + err.Error())
+	}
+	return StrVal(strings.TrimRight(s, "\r")), nr
+}
+
+// readLineBytes consumes through the newline without reading ahead. A zero
+// limit keeps the entire line; a positive limit caps only the returned text.
+func readLineBytes(rdr io.Reader, limit int) (string, int, error) {
 	nr := 0
 	var sb strings.Builder
 	b := make([]byte, 1)
@@ -326,25 +339,16 @@ func readline(rdr io.Reader, errPrefix string) (Value, int) {
 		if n > 0 {
 			nr++
 			if b[0] == '\n' {
-				break
+				return sb.String(), nr, nil
 			}
-			if sb.Len() < MaxLine {
+			if limit == 0 || sb.Len() < limit {
 				sb.WriteByte(b[0])
 			}
 		}
-		if err == io.EOF {
-			if sb.Len() == 0 {
-				return False, nr
-			}
-			break
-		}
 		if err != nil {
-			panic(errPrefix + err.Error())
+			return sb.String(), nr, err
 		}
 	}
-	s := sb.String()
-	s = strings.TrimRight(s, "\r")
-	return SuStr(s), nr
 }
 
 // appender is a workaround for a Windows bug

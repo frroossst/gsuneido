@@ -17,24 +17,38 @@ func TestSuRecord(t *testing.T) {
 	r := new(SuRecord)
 	assert.T(t).This(r.Type()).Is(types.Record)
 	assert.T(t).This(r.String()).Is("[]")
-	r.Set(SuStr1("a"), SuInt(123))
+	r.Set(StrVal("a"), SuInt16(123))
 	assert.T(t).This(r.String()).Is("[a: 123]")
+}
+
+func TestSuRecordFromRowOffset(t *testing.T) {
+	var rb RecordBuilder
+	row := NewRow(rb.Build())
+	hdr := SimpleHeader(nil)
+	test := func(table string, off, expected uint64) {
+		t.Helper()
+		r := SuRecordFromRow(row, hdr, table, nil, off)
+		assert.T(t).This(r.recoff).Is(expected)
+		assert.T(t).This(r.table).Is(table)
+	}
+	test("tmp", 123, 123)
+	test("tmp", 0, 0)
+	test("", 123, 0)
 }
 
 func TestSuRecord_ReadonlyUnpack(t *testing.T) {
 	b := RecordBuilder{}
-	b.Add(SuInt(123))
+	b.Add(SuInt16(123))
 	b.Add(SuStr("foobar"))
 	rec := b.Build()
-	dbrec := DbRec{Record: rec}
-	row := Row{dbrec}
+	row := NewRow(rec)
 
 	hdr := NewHeader([][]string{{"num", "str"}}, []string{"num", "str"})
-	surec := SuRecordFromRow(row, hdr, "", nil)
+	surec := SuRecordFromRow(row, hdr, "", nil, 0)
 
 	assert.T(t).This(surec.Get(nil, SuStr("str"))).Is(SuStr("foobar"))
 	surec.SetReadOnly()
-	assert.T(t).This(surec.Get(nil, SuStr("num"))).Is(SuInt(123))
+	assert.T(t).This(surec.Get(nil, SuStr("num"))).Is(SuInt16(123))
 }
 
 func TestSuRecord_Concurrency(t *testing.T) {
@@ -51,7 +65,7 @@ func TestSuRecord_Concurrency(t *testing.T) {
 	rb := RecordBuilder{}
 	rb.Add(randCol())
 	rb.Add(randCol())
-	row := Row{DbRec{Record: rb.Build()}}
+	row := NewRow(rb.Build())
 	getrec, setrec := func() (func() *SuRecord, func(*SuRecord)) {
 		rec := NewSuRecord()
 		rec.SetConcurrent()
@@ -73,7 +87,7 @@ func TestSuRecord_Concurrency(t *testing.T) {
 			case 0:
 				return this.Get(th, randCol())
 			case 1:
-				this.Put(th, randCol(), SuStr(randCol()))
+				this.Put(th, randCol(), randCol())
 			}
 			return nil
 		},
@@ -87,18 +101,18 @@ func TestSuRecord_Concurrency(t *testing.T) {
 			case 0:
 				getrec().Get(th, randCol())
 			case 1:
-				getrec().Put(th, randCol(), SuStr(randCol()))
+				getrec().Put(th, randCol(), randCol())
 			case 2:
 				r := NewSuRecord()
 				r.SetConcurrent()
-				r.AttachRule(SuStr1("c"), rule)
-				r.AttachRule(SuStr1("d"), rule)
+				r.AttachRule(StrVal("c"), rule)
+				r.AttachRule(StrVal("d"), rule)
 				setrec(r)
 			case 3:
-				r := SuRecordFromRow(row, SimpleHeader(cols), "", nil)
+				r := SuRecordFromRow(row, SimpleHeader(cols), "", nil, 0)
 				r.SetConcurrent()
-				r.AttachRule(SuStr1("c"), rule)
-				r.AttachRule(SuStr1("d"), rule)
+				r.AttachRule(StrVal("c"), rule)
+				r.AttachRule(StrVal("d"), rule)
 				setrec(r)
 			case 4:
 				r := getrec().Copy().(*SuRecord)
@@ -162,8 +176,8 @@ func TestSuRecord_RuleSetConcurrentUnlock(t *testing.T) {
 		},
 		ParamSpec: ParamSpec0}
 
-	rec.AttachRule(SuStr1("a"), ruleA)
-	rec.AttachRule(SuStr1("b"), ruleB)
+	rec.AttachRule(StrVal("a"), ruleA)
+	rec.AttachRule(StrVal("b"), ruleB)
 
 	hdr := SimpleHeader([]string{"a", "b"})
 	th := &Thread{}

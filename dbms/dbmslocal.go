@@ -15,6 +15,7 @@ import (
 	"github.com/apmckinlay/gsuneido/core/trace"
 	"github.com/apmckinlay/gsuneido/db19"
 	"github.com/apmckinlay/gsuneido/db19/index/ixkey"
+	"github.com/apmckinlay/gsuneido/db19/stor"
 	"github.com/apmckinlay/gsuneido/db19/tools"
 	qry "github.com/apmckinlay/gsuneido/dbms/query"
 	"github.com/apmckinlay/gsuneido/options"
@@ -42,13 +43,32 @@ func NewDbmsLocal(db *db19.Database) *DbmsLocal {
 
 var _ IDbms = (*DbmsLocal)(nil)
 
-func (dbms *DbmsLocal) Admin(admin string, sv *Sviews) {
+func (dbms *DbmsLocal) Admin(admin string, sv *Sviews, perms *Perms) {
 	trace.Dbms.Println("Admin", admin)
-	qry.DoAdmin(dbms.db, admin, sv)
+	qry.DoAdmin(dbms.db, admin, sv, perms)
 }
 
-func (dbms *DbmsLocal) Auth(th *Thread, data Value) bool {
-	return true
+// AdminTest executes an admin command with all permissions.
+// It is used by tests that aren't exercising permissions.
+func (dbms *DbmsLocal) AdminTest(admin string) {
+	dbms.Admin(admin, nil, AllPerms)
+}
+
+func (*DbmsLocal) Auth(th *Thread, data Value) (result bool) {
+	authFn := Global.FindName(th, "Auth")
+	if authFn == nil {
+		return false
+	}
+	perms := &Perms{}
+	th.SetNewPerms(perms)
+	prev := th.SetPerms(perms)
+	defer func() {
+		if !result {
+			th.SetPerms(prev)
+		}
+		th.SetNewPerms(nil)
+	}()
+	return ToBool(th.CallEach(authFn, data))
 }
 
 func (dbms *DbmsLocal) Check(full bool) string {
@@ -58,12 +78,32 @@ func (dbms *DbmsLocal) Check(full bool) string {
 	return ""
 }
 
+func (dbms *DbmsLocal) ClearStats() {
+	dbms.db.ClearStats()
+}
+
+// RegenStats regenerates the persistent stats for the existing stats columns.
+// It returns an error message, or "" on success.
+func (dbms *DbmsLocal) RegenStats() string {
+	if err := tools.RegenStats(dbms.db); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
 func (*DbmsLocal) Connections() Value {
 	return connections()
 }
 
-func (dbms *DbmsLocal) Cursor(query string, sv *Sviews) ICursor {
-	tran := dbms.db.NewReadTran()
+func (dbms *DbmsLocal) New() IDbms {
+	return dbms // ok to reuse, thread-safe
+}
+
+// Cursor builds a cursor using perms for the transaction it is planned with.
+// Passing the connection's perms also protects against accidentally using
+// the build transaction instead of the transaction passed to Get.
+func (dbms *DbmsLocal) Cursor(query string, sv *Sviews, perms *Perms) ICursor {
+	tran := dbms.db.NewReadTran(perms)
 	q, fixcost, varcost := buildQuery(query, tran, sv, qry.CursorMode)
 	trace.Query.Println("cursor", fixcost+varcost, "-", query)
 	return cursorLocal{queryLocal{
@@ -120,6 +160,11 @@ func (*DbmsLocal) Exec(th *Thread, v Value) Value {
 	defer UseMainSuneido(th)()
 	trace.Dbms.Println("Exec", v)
 	fname := execName(v)
+	if p := th.Perms(); !p.ServerEvalAllowed(fname) {
+		panic("ServerEval: not permitted: " + fname)
+	}
+	perms := th.SetPerms(AllPerms)
+	defer th.SetPerms(perms)
 	if before, after, ok := strings.Cut(fname, "."); ok {
 		ob := Global.GetName(th, before)
 		m := after
@@ -135,16 +180,16 @@ func (dbms *DbmsLocal) Final() int {
 
 // Get handles QueryFirst, QueryLast, Query1, QueryEmpty?
 func (dbms *DbmsLocal) Get(
-	th *Thread, query Value, dir Dir) (Row, *Header, string) {
-	tran := dbms.db.NewReadTran()
+	th *Thread, query Value, dir Dir) (Row, *Header, string, uint64) {
+	tran := dbms.db.NewReadTran(th.Perms())
 	defer tran.Complete()
 	return get(th, tran, query, dir)
 }
 
 func (dbms *DbmsLocal) Info() Value {
 	ob := &SuObject{}
-	ob.Set(SuStr("currentSize"), Int64Val(int64(dbms.db.Size())))
-	ob.Set(SuStr("timeoutMin"), IntVal(int(options.TimeoutMinutes)))
+	ob.Set(StrVal("currentSize"), IntVal(dbms.db.Size()))
+	ob.Set(StrVal("timeoutMin"), IntVal(options.TimeoutMinutes))
 	return ob
 }
 
@@ -180,7 +225,7 @@ func (dbms *DbmsLocal) LibGet(name string) []string {
 	}()
 
 	defs := make([]string, 0, 4)
-	rt := dbms.db.NewReadTran()
+	rt := dbms.db.NewReadTran(AllPerms)
 	libs := dbms.libraries.Load()
 	for _, lib := range libs {
 		defs = dbms.LibGet1(rt, lib, name, defs)
@@ -214,7 +259,7 @@ func (dbms *DbmsLocal) LibGet1(rt *db19.ReadTran, lib, name string, defs []strin
 	for _, tag := range options.LibraryTags {
 		nametag := name + tag
 		rb.Add(Pack(SuStr(nametag)))
-		rb.Add(Pack(SuInt(-1)))
+		rb.Add(Pack(SuInt16(-1)))
 		key := rb.String()
 		off := ix.Lookup(key)
 		if off != 0 {
@@ -262,12 +307,13 @@ func (*DbmsLocal) Timestamp() SuDate {
 	return db19.Timestamp()
 }
 
-func (dbms *DbmsLocal) Transaction(update bool) ITran {
+func (dbms *DbmsLocal) Transaction(update bool, perms *Perms) ITran {
 	if update {
-		t := dbms.db.NewUpdateTran()
+		t := dbms.db.NewUpdateTran(perms)
 		return &UpdateTranLocal{UpdateTran: t}
 	}
-	return &ReadTranLocal{ReadTran: dbms.db.NewReadTran()}
+	t := dbms.db.NewReadTran(perms)
+	return &ReadTranLocal{ReadTran: t}
 }
 
 // Transactions only returns the update transactions
@@ -304,7 +350,7 @@ func (dbms *DbmsLocal) Use(lib string) bool {
 }
 
 func (dbms *DbmsLocal) checkLibrary(lib string) {
-	rt := dbms.db.NewReadTran()
+	rt := dbms.db.NewReadTran(AllPerms)
 	if rt.GetIndex(lib, libKey) == nil || rt.ColToFld(lib, "text") == -1 {
 		panic("Use: invalid library: " + lib)
 	}
@@ -320,10 +366,14 @@ func (dbms *DbmsLocal) updateLibraries(fn func(libs []string) []string) bool {
 	return slices.Equal(oldlibs, dbms.libraries.Swap(newlibs))
 }
 
-func (dbms *DbmsLocal) FormatQuery(query string) string {
-	t := dbms.db.NewReadTran()
+func (dbms *DbmsLocal) FormatQuery(query string, perms *Perms) string {
+	t := dbms.db.NewReadTran(perms)
 	defer t.Complete()
 	return qry.Format(t, query)
+}
+
+func (dbms *DbmsLocal) CloseConn() {
+	// nop for DbmsLocal
 }
 
 func (dbms *DbmsLocal) Close() {
@@ -358,14 +408,14 @@ type ReadTranLocal struct {
 	*db19.ReadTran
 }
 
-func (t ReadTranLocal) Get(th *Thread, query Value, dir Dir) (Row, *Header, string) {
+func (t ReadTranLocal) Get(th *Thread, query Value, dir Dir) (Row, *Header, string, uint64) {
 	return get(th, t.ReadTran, query, dir)
 }
 
 func (t ReadTranLocal) Query(query string, sv *Sviews) IQuery {
 	q, fixcost, varcost := buildQuery(query, t.ReadTran, sv, qry.ReadMode)
 	trace.Query.Println(fixcost+varcost, "-", query)
-	return queryLocal{Query: q, cost: fixcost + varcost, mode: qry.ReadMode}
+	return queryLocal{Query: q, store: t.GetStore(), cost: fixcost + varcost, mode: qry.ReadMode}
 }
 
 func (t ReadTranLocal) Action(*Thread, string) int {
@@ -378,7 +428,7 @@ type UpdateTranLocal struct {
 	*db19.UpdateTran
 }
 
-func (t UpdateTranLocal) Get(th *Thread, query Value, dir Dir) (Row, *Header, string) {
+func (t UpdateTranLocal) Get(th *Thread, query Value, dir Dir) (Row, *Header, string, uint64) {
 	return get(th, t.UpdateTran, query, dir)
 }
 
@@ -389,7 +439,7 @@ func (t UpdateTranLocal) Output(th *Thread, table string, rec Record) {
 func (t UpdateTranLocal) Query(query string, sv *Sviews) IQuery {
 	q, fixcost, varcost := buildQuery(query, t.UpdateTran, sv, qry.UpdateMode)
 	trace.Query.Println("update", fixcost+varcost, "-", query)
-	return queryLocal{Query: q, cost: fixcost + varcost, mode: qry.UpdateMode}
+	return queryLocal{Query: q, store: t.GetStore(), cost: fixcost + varcost, mode: qry.UpdateMode}
 }
 
 func (t UpdateTranLocal) Action(th *Thread, action string) int {
@@ -423,9 +473,10 @@ func UseMainSuneido(th *Thread) func() {
 type queryLocal struct {
 	// Query is embedded so most methods are "inherited" directly
 	qry.Query
-	keys []string // cache
-	cost qry.Cost
-	mode qry.Mode
+	store *stor.Stor
+	keys  []string // cache
+	cost  qry.Cost
+	mode  qry.Mode
 }
 
 func (q queryLocal) Keys() []string {
@@ -461,14 +512,17 @@ func (q queryLocal) Order() []string {
 // Get does Rewind when it hits eof, so Next and Prev wrap around
 // SuQuery converts this to sticking at eof unidirectionally.
 // And the underlying OverIter just sticks at eof regardless of direction.
-func (q queryLocal) Get(th *Thread, dir Dir) (Row, string) {
+func (q queryLocal) Get(th *Thread, dir Dir) (Row, string, uint64) {
 	defer UseMainSuneido(th)()
 	row := q.Query.Get(th, dir)
-	if row == nil {
+	var off uint64
+	if row.Eof() {
 		// this is required for SuQuery to stick at eof unidirectionally
 		q.Query.Rewind()
+	} else {
+		off = db19.RecToOff(q.store, row.Get(0))
 	}
-	return row, q.Query.Updateable()
+	return row, q.Query.Updateable(), off
 }
 
 func (q queryLocal) Output(th *Thread, rec Record) {
@@ -490,7 +544,8 @@ type cursorLocal struct {
 	queryLocal
 }
 
-func (q cursorLocal) Get(th *Thread, t ITran, dir Dir) (Row, string) {
+func (q cursorLocal) Get(th *Thread, t ITran, dir Dir) (Row, string, uint64) {
 	q.Query.SetTran(t.(qry.QueryTran))
+	q.store = t.(qry.QueryTran).GetStore()
 	return q.queryLocal.Get(th, dir)
 }

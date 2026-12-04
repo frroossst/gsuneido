@@ -6,7 +6,6 @@ package llm
 import (
 	"testing"
 
-	"github.com/apmckinlay/gsuneido/core"
 	"github.com/apmckinlay/gsuneido/db19"
 	"github.com/apmckinlay/gsuneido/db19/stor"
 	"github.com/apmckinlay/gsuneido/dbms"
@@ -17,18 +16,18 @@ import (
 func TestTablesTool(t *testing.T) {
 	assert := assert.T(t)
 	db := db19.CreateDb(stor.HeapStor(8192))
-	dbms := dbms.NewDbmsLocal(db)
-	core.GetDbms = func() core.IDbms { return dbms }
-	query.DoAdmin(db, `create alpha (a, b) key(a)`, nil)
-	query.DoAdmin(db, `create beta (x, y) key(x)`, nil)
-	query.DoAdmin(db, `create gamma (m, n) key(m)`, nil)
+	dbmsLocal := dbms.NewDbmsLocal(db)
+	query.DoAdminTest(db, `create alpha (a, b) key(a)`)
+	query.DoAdminTest(db, `create beta (x, y) key(x)`)
+	query.DoAdminTest(db, `create gamma (m, n) key(m)`)
 
-	output, err := tablesTool("")
+	output, err := tablesTool(testToolContext(dbmsLocal), "")
 	assert.That(err == nil)
-	assert.This(output.Tables).Is([]string{"alpha", "beta", "columns", "dbstats", "gamma", "indexes", "tables", "views"})
+	assert.This(output.Tables).Is([]string{"alpha", "beta", "columns", "dbstats",
+		"gamma", "history", "indexes", "tables", "views"})
 	assert.That(output.HasMore == false)
 
-	output, err = tablesTool("b")
+	output, err = tablesTool(testToolContext(dbmsLocal), "b")
 	assert.That(err == nil)
 	assert.This(output.Tables).Is([]string{"beta"})
 	assert.That(output.HasMore == false)

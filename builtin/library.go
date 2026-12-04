@@ -14,7 +14,7 @@ func Libraries(th *Thread, args []Value) Value {
 	list := th.Dbms().Libraries()
 	var ob SuObject
 	for _, s := range list {
-		ob.Add(SuStr(s))
+		ob.Add(StrVal(s))
 	}
 	return &ob
 }
@@ -64,5 +64,3 @@ func LibraryOverrideClear() Value {
 var _ = AddInfo("intern.count", intern.Count)
 
 var _ = AddInfo("intern.bytes", intern.Bytes)
-
-var _ = AddInfo("intern.recent", intern.Recent)

@@ -88,6 +88,58 @@ func TestBitOperations(t *testing.T) {
 	assert.T(t).This(hasBit(blk, 65534)).Is(false)
 }
 
+func TestRecycleClearsBlock(t *testing.T) {
+	b := &Bitmap{}
+
+	// first conversion frees an array block into the pool
+	for i := range uint64(4200) {
+		b.Add(i)
+	}
+	// second conversion reuses the pooled block; stale bits must not leak in
+	for i := range uint64(4200) {
+		b.Add(65536 + i)
+	}
+
+	for i := range uint64(4200) {
+		assert.T(t).This(b.Has(65536 + i)).Is(true)
+	}
+	for i := uint64(4200); i < 1<<16; i++ {
+		assert.T(t).This(b.Has(65536 + i)).Is(false)
+	}
+}
+
+// The Build/Probe benchmarks mirror util/blkbloom, generating 32 bit values
+// on the fly with mix (no large slice).
+const benchN = 1_000_000
+
+func mix(h uint64) uint64 {
+	h += 0x9e3779b97f4a7c15
+	h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+	h = (h ^ (h >> 27)) * 0x94d049bb133111eb
+	return h ^ (h >> 31)
+}
+
+func benchValue(i uint64) uint64 {
+	return mix(i) & (1<<32 - 1)
+}
+
+func BenchmarkBuild(b *testing.B) {
+	bm := &Bitmap{}
+	for i := uint64(0); b.Loop(); i++ {
+		bm.Add(benchValue(i))
+	}
+}
+
+func BenchmarkProbe(b *testing.B) {
+	bm := &Bitmap{}
+	for i := range uint64(benchN) {
+		bm.Add(benchValue(i))
+	}
+	for i := uint64(0); b.Loop(); i++ {
+		bm.Has(benchValue(i))
+	}
+}
+
 func BenchmarkAdd(b *testing.B) {
 	limit := 16 * 64 * 1024
 	rnd := func() uint64 {

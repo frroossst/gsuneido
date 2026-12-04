@@ -14,10 +14,12 @@ import (
 	tok "github.com/apmckinlay/gsuneido/compile/tokens"
 	. "github.com/apmckinlay/gsuneido/core"
 	"github.com/apmckinlay/gsuneido/core/trace"
+	"github.com/apmckinlay/gsuneido/db19"
 	"github.com/apmckinlay/gsuneido/db19/index/iface"
 	"github.com/apmckinlay/gsuneido/db19/index/ixkey"
 	"github.com/apmckinlay/gsuneido/util/ascii"
 	"github.com/apmckinlay/gsuneido/util/assert"
+	"github.com/apmckinlay/gsuneido/util/blkbloom"
 	"github.com/apmckinlay/gsuneido/util/set"
 	"github.com/apmckinlay/gsuneido/util/slc"
 	"github.com/apmckinlay/gsuneido/util/str"
@@ -42,10 +44,14 @@ type Where struct {
 	// idxSel is for the chosen index
 	idxSelBase   *idxSel
 	idxSelActive *idxSel
+	bloomSel     *idxSel
+	bloomFilter  ast.Expr
+	bloomCtx     ixContext
+	bloom        blkbloom.Bloom
 	selConflict  bool      // conflict from Select
 	expr         *ast.Nary // And
 
-	// curPtrng is idxSelActive.prefixRanges[idxSelPos]
+	// curPtrng is w.idxSelActive.prefixRanges[w.idxSelPos]
 	curPtrng pointRange
 
 	rowCtx ast.RowContext
@@ -53,8 +59,10 @@ type Where struct {
 	// singleSels are set by Select when singleton
 	singleSels Sels
 
-	idxSels []*idxSel // from optInit, result of perIndex
-	// idxSelPos is the current index in idxSel.ptrngs
+	idxSels       []*idxSel // from optInit, result of perIndex
+	colFracs      []colFrac
+	combinedFracs map[[2]*idxSel]float64
+	// idxSelPos is the current index in w.idxSelActive.prefixRanges
 	idxSelPos int
 	// eof is set when advance returns false (past end or past beginning)
 	// to enforce "plain stick" cursor behavior: once past eof, stay past eof
@@ -81,7 +89,8 @@ type Where struct {
 	srcIndex []string // set by setApproach, used by Lookup
 	wFixed   Fixed
 
-	wfrac float64
+	wfrac   float64
+	minFrac float64 // smallest idxSel indexRangeFrac
 }
 
 type optInited byte
@@ -95,8 +104,9 @@ const (
 type whereApproach struct {
 	index []string
 	*idxSel
-	cost Cost
-	mode Mode
+	bloomSel *idxSel
+	cost     Cost
+	mode     Mode
 }
 
 var whereSingletonCount atomic.Int64
@@ -116,7 +126,6 @@ func NewWhere(src Query, expr ast.Expr, t QueryTran) *Where {
 	w.dataFilter = expr.(*ast.Nary)
 	w.header = src.Header()
 	w.rowSiz.Set(src.rowSize())
-	w.singleTbl.Set(src.SingleTable())
 	w.calcFixed()
 	if !w.conflict {
 		w.conflict = w.exprFalse()
@@ -131,6 +140,9 @@ func NewWhere(src Query, expr ast.Expr, t QueryTran) *Where {
 }
 
 func (w *Where) SetTran(t QueryTran) {
+	if w.t != t {
+		w.bloom = nil
+	}
 	w.t = t
 	w.source.SetTran(t)
 	w.rowCtx.Tran = nil
@@ -138,6 +150,9 @@ func (w *Where) SetTran(t QueryTran) {
 
 func (w *Where) String() string {
 	s := "where"
+	if w.bloomSel != nil {
+		s += "+" + str.Join("(,)", w.bloomSel.index)
+	}
 	if w.conflict {
 		s += " /*NOTHING*/"
 		if w.optimized {
@@ -187,7 +202,7 @@ func addFixed(fixed Fixed, e ast.Expr) (Fixed, bool) {
 	if b, ok := e.(*ast.Binary); ok && (b.Tok == tok.Is || b.Tok == tok.Lte) {
 		if id, ok := b.Lhs.(*ast.Ident); ok {
 			if c, ok := b.Rhs.(*ast.Constant); ok {
-				if b.Tok == tok.Is || c.Val == EmptyStr {
+				if b.Tok == tok.Is || IsEmptyStr(c.Val) {
 					return fixedAnd(fixed, id.Name, c.Val)
 				}
 			}
@@ -281,11 +296,11 @@ func (w *Where) Nrows() (int, int) {
 
 func (w *Where) calcNrows() (int, int) {
 	assert.That(w.optInited == optInitInProgress)
-	// Note: Nrows uses wfrac directly, while WhereCost uses the per-stage
-	// fractions (prefixFrac, skipFrac, etc.) from splitFrac. These are only
-	// consistent when a dataFilter is present; otherwise the cost model is
-	// intentionally pessimistic (see splitFrac). This is acceptable since
-	// cost is used for index selection, not row estimation.
+	// Note: Nrows uses wfrac directly, while WhereCost uses
+	// the per-stage fractions (prefixFrac, skipFrac, etc.).
+	// These are only consistent when a dataFilter is present;
+	// otherwise the cost model is intentionally pessimistic.
+	// This is acceptable since cost is used for index selection.
 	srcNrows, srcPop := w.source.Nrows()
 	if w.conflict || srcPop == 0 {
 		return 0, srcPop
@@ -327,48 +342,9 @@ func (w *Where) Transform() Query {
 		src := NewWhere(q.source, newExpr, w.t)
 		return NewRename(src, q.from, q.to).Transform()
 	case *Extend:
-		// move where before extend, unless it depends on rules
-		var before, after []ast.Expr
-		for _, e := range w.expr.Exprs {
-			if q.needRule(e.Columns()) {
-				after = append(after, e)
-			} else {
-				before = append(before, replaceExpr(e, q.cols, q.exprs, false))
-			}
-		}
-		if before == nil { // no split
-			return w.transform(src)
-		}
-		src := NewWhere(q.source,
-			&ast.Nary{Tok: tok.And, Exprs: before}, w.t)
-		q = NewExtend(src, q.cols, q.exprs)
-		if after == nil {
-			return q.Transform()
-		}
-		e := &ast.Nary{Tok: tok.And, Exprs: after}
-		return NewWhere(q, e, w.t).Transform()
+		return w.transformExtend(q)
 	case *Summarize:
-		// split where before & after summarize
-		cols1 := q.source.Columns()
-		var before, after []ast.Expr
-		for _, e := range w.expr.Exprs {
-			if set.HasSubset(cols1, e.Columns()) {
-				before = append(before, e)
-			} else {
-				after = append(after, e)
-			}
-		}
-		if before == nil { // no split
-			return w.transform(src)
-		}
-		src := NewWhere(q.source,
-			&ast.Nary{Tok: tok.And, Exprs: before}, w.t)
-		q = NewSummarize(src, q.hint, q.by, q.cols, q.ops, q.ons)
-		if after == nil {
-			return q.Transform()
-		}
-		e := &ast.Nary{Tok: tok.And, Exprs: after}
-		return NewWhere(q, e, w.t).Transform()
+		return w.transformSummarize(q)
 	case *Intersect:
 		// distribute where over intersect
 		// no project because Intersect Columns are the intersection
@@ -390,47 +366,98 @@ func (w *Where) Transform() Query {
 	case *Times:
 		// split where over times
 		return w.split(q, func(src1, src2 Query) Query {
-			return NewTimes(src1, src2).Transform()
+			return NewTimes(src1, src2)
 		})
 	case *Join:
 		// split where over join
 		return w.split(q, func(src1, src2 Query) Query {
-			return q.With(src1, src2).Transform()
+			return q.With(src1, src2)
 		})
+	case *LeftJoin:
+		if w.leftJoinToJoin(q) {
+			return w.split(q, func(src1, src2 Query) Query {
+				return NewJoin(src1, src2, q.by, w.t)
+			})
+		}
+		return w.transformLeftJoin(q)
 	case *SemiJoin:
 		// move where before semijoin
 		src1 := NewWhere(q.source1, w.expr, w.t)
 		return q.With(src1, q.source2).Transform()
-	case *LeftJoin:
-		if w.leftJoinToJoin(q) {
-			return w.split(q, func(src1, src2 Query) Query {
-				return NewJoin(src1, src2, q.by, w.t).Transform()
-			})
-		}
-		// split where over leftjoin (left side only)
-		cols1 := q.source1.Columns()
-		var common, exprs1 []ast.Expr
-		for _, e := range w.expr.Exprs {
-			if set.HasSubset(cols1, e.Columns()) {
-				exprs1 = append(exprs1, e)
-			} else {
-				common = append(common, e)
-			}
-		}
-		if exprs1 == nil { // no split
-			return w.transform(src)
-		}
-		src1 := NewWhere(q.source1,
-			&ast.Nary{Tok: tok.And, Exprs: exprs1}, w.t)
-		q2 := q.With(src1, q.source2).Transform()
-		if common == nil {
-			return q2
-		}
-		e := &ast.Nary{Tok: tok.And, Exprs: common}
-		return NewWhere(q2, e, w.t).Transform()
 	default:
 		return w.transform(src)
 	}
+}
+
+func (w *Where) transformExtend(q *Extend) Query {
+	// move where before extend, unless it depends on rules
+	var before, after []ast.Expr
+	for _, e := range w.expr.Exprs {
+		if q.needRule(e.Columns()) {
+			after = append(after, e)
+		} else {
+			before = append(before, replaceExpr(e, q.cols, q.exprs, false))
+		}
+	}
+	if before == nil { // no split
+		return w.transform(q)
+	}
+	src := NewWhere(q.source,
+		&ast.Nary{Tok: tok.And, Exprs: before}, w.t)
+	q2 := NewExtend(src, q.cols, q.exprs)
+	if after == nil {
+		return q2.Transform()
+	}
+	e := &ast.Nary{Tok: tok.And, Exprs: after}
+	return NewWhere(q2, e, w.t).Transform()
+}
+
+func (w *Where) transformSummarize(q *Summarize) Query {
+	// split where before & after summarize
+	cols1 := q.source.Columns()
+	var before, after []ast.Expr
+	for _, e := range w.expr.Exprs {
+		if set.HasSubset(cols1, e.Columns()) {
+			before = append(before, e)
+		} else {
+			after = append(after, e)
+		}
+	}
+	if before == nil { // no split
+		return w.transform(q)
+	}
+	src := NewWhere(q.source,
+		&ast.Nary{Tok: tok.And, Exprs: before}, w.t)
+	q2 := NewSummarize(src, q.hint, q.by, q.cols, q.ops, q.ons)
+	if after == nil {
+		return q2.Transform()
+	}
+	e := &ast.Nary{Tok: tok.And, Exprs: after}
+	return NewWhere(q2, e, w.t).Transform()
+}
+
+func (w *Where) transformLeftJoin(q *LeftJoin) Query {
+	// split where over leftjoin (left side only)
+	cols1 := q.source1.Columns()
+	var common, exprs1 []ast.Expr
+	for _, e := range w.expr.Exprs {
+		if set.HasSubset(cols1, e.Columns()) {
+			exprs1 = append(exprs1, e)
+		} else {
+			common = append(common, e)
+		}
+	}
+	if exprs1 == nil { // no split
+		return w.transform(q)
+	}
+	src1 := NewWhere(q.source1,
+		&ast.Nary{Tok: tok.And, Exprs: exprs1}, w.t)
+	q2 := q.With(src1, q.source2).Transform()
+	if common == nil {
+		return q2
+	}
+	e := &ast.Nary{Tok: tok.And, Exprs: common}
+	return NewWhere(q2, e, w.t).Transform()
 }
 
 func (w *Where) transform(src Query) Query {
@@ -472,19 +499,25 @@ func nEmpty(n int) []ast.Expr {
 	return list
 }
 
-func (w *Where) split(q2 Query, newQ2 func(Query, Query) Query) Query {
-	src2 := q2.(q2i).Source2()
-	src1 := q2.(q2i).Source()
+type query2i interface {
+	Query
+	q2i
+}
+
+func (w *Where) split(src query2i, newQ2 func(Query, Query) Query) Query {
+	src1 := src.Source()
+	src2 := src.Source2()
 	cols1 := src1.Columns()
 	cols2 := src2.Columns()
 	var common, exprs1, exprs2 []ast.Expr
 	for _, e := range w.expr.Exprs {
 		used := false
-		if set.HasSubset(cols1, e.Columns()) {
+		eCols := e.Columns()
+		if set.HasSubset(cols1, eCols) {
 			exprs1 = append(exprs1, e)
 			used = true
 		}
-		if set.HasSubset(cols2, (e.Columns())) {
+		if set.HasSubset(cols2, eCols) {
 			if used {
 				e = replaceExpr(e, nil, nil, true) // clone
 			}
@@ -495,18 +528,16 @@ func (w *Where) split(q2 Query, newQ2 func(Query, Query) Query) Query {
 			common = append(common, e)
 		}
 	}
+	if exprs1 == nil && exprs2 == nil {
+		return w.transform(src)
+	}
 	if exprs1 != nil {
 		src1 = NewWhere(src1, &ast.Nary{Tok: tok.And, Exprs: exprs1}, w.t)
 	}
 	if exprs2 != nil {
 		src2 = NewWhere(src2, &ast.Nary{Tok: tok.And, Exprs: exprs2}, w.t)
 	}
-	if exprs1 != nil || exprs2 != nil {
-		q2 = newQ2(src1, src2).Transform()
-	}
-	if exprs1 == nil && exprs2 == nil {
-		return w.transform(q2)
-	}
+	q2 := newQ2(src1, src2).Transform()
 	if common != nil {
 		e := &ast.Nary{Tok: tok.And, Exprs: common}
 		return NewWhere(q2, e, w.t)
@@ -518,17 +549,54 @@ func (w *Where) split(q2 Query, newQ2 func(Query, Query) Query) Query {
 
 func (w *Where) optimize(mode Mode, req Require) (Cost, Cost, any) {
 	w.optInit()
+	if trace.WhereOpt.On() {
+		trace.WhereOpt.Println(mode, req, String(w))
+	}
+	if w.tbl != nil && w.tbl.modeNotSupported(mode) {
+		trace.WhereOpt.Println("    schema table not supported by cursor")
+		return impossible, impossible, nil
+	}
 	if w.conflict {
+		trace.WhereOpt.Println("    conflict, cost", 0)
 		return 0, 0, nil
 	}
 	if w.tbl == nil || w.tbl.isSingleton() {
 		fixcost, varcost := Optimize(w.source, mode, req)
+		trace.WhereOpt.Println("    source filtering, cost", fixcost, varcost)
 		return fixcost, varcost, nil
 	}
 	if req.use == ReqUnique {
 		return w.optWhereLookup(mode, req)
 	}
+	// trackIndexUsage is deliberately called in optimize
+	// (i.e. for each approach strategy considered)
+	// to make it insensitive to the current physical index
+	// and its resulting approach strategy.
+	// Only tracking the chosen approach strategy e.g. in SetApproach
+	// tends to lock in the current physical index.
+	w.trackIndexUsage(req)
 	return w.optWhereIdx(mode, req)
+}
+
+func (w *Where) trackIndexUsage(req Require) {
+	if w.singleton || w.tbl.info.Size < smallTable || len(w.tbl.indexes) == 1 {
+		return
+	}
+	nrows := int(float64(req.frac) * w.minFrac * float64(w.tbl.info.Nrows))
+	if nrows <= 2 {
+		return
+	}
+	for i, idx := range w.source.Indexes() {
+		if len(req.cols) > 0 && req.SatisfiedByWithFixed(idx, w.fixed) {
+			w.t.BusyAddScan(w.tbl.name, i, nrows)
+			continue
+		}
+		isel := w.getIdxSel(idx)
+		if isel != nil &&
+			isel.indexRangeFrac < 1 && isel.indexRangeFrac <= 4*w.minFrac {
+			w.t.BusyAddScan(w.tbl.name, i, nrows)
+		}
+	}
 }
 
 func (w *Where) optWhereIdx(mode Mode, req Require) (Cost, Cost, any) {
@@ -537,36 +605,111 @@ func (w *Where) optWhereIdx(mode Mode, req Require) (Cost, Cost, any) {
 		// because source is a Table and Table keys are a subset of indexes
 		isel := w.idxSels[0]
 		cost := w.tbl.lookupCost(isel.index)
+		trace.WhereOpt.Println("    singleton, use first index",
+			isel.index, "cost", cost)
 		return 0, cost, &whereApproach{index: isel.index, cost: cost, idxSel: isel, mode: mode}
 	}
 	type bestIdx struct {
-		index  []string
-		idxSel *idxSel
+		index    []string
+		idxSel   *idxSel
+		bloomSel *idxSel
 	}
 	best := newBest[bestIdx]()
+	scanRank := func(isel *idxSel) (skip bool, prefix int) {
+		if isel != nil {
+			return isel.skipLen > 0, isel.prefixLen
+		}
+		return false, 0
+	}
+	// Near-ties are broken by structural coverage, which is more reliable
+	// than small differences in estimated cost.
+	// Bloom filters are probabilistic and have a build cost that only pays off
+	// if the selectivity estimates are right, so they never win a near-tie
+	// against a plain index plan (they must be strictly cheaper).
+	// Only the main index's coverage counts, not the Bloom's.
+	best.prefer = func(next, cur bestIdx) bool {
+		if (next.bloomSel != nil) != (cur.bloomSel != nil) {
+			return next.bloomSel == nil
+		}
+		nc := next.idxSel.coveredCount()
+		cc := cur.idxSel.coveredCount()
+		if nc != cc {
+			return nc > cc
+		}
+		ns, np := scanRank(next.idxSel)
+		cs, cp := scanRank(cur.idxSel)
+		if ns != cs {
+			return !ns
+		}
+		return np > cp
+	}
+	nrows, _ := w.tbl.Nrows()
 	for _, idx := range w.source.Indexes() {
 		if !req.SatisfiedByWithFixed(idx, w.fixed) {
+			trace.WhereOpt.Println("    index", idx, "does not satisfy requirement")
 			continue
 		}
-		_, varCost, _ := w.tbl.optimize(mode, OrderReq(idx, 1.0))
+		varCost := w.tbl.costFor(idx, NoneReq(1.0))
 		irFrac := 1.0
 		ifFrac := 1.0
 		df := true
+		kf := false
 		isel := w.getIdxSel(idx)
 		if isel != nil {
 			irFrac = isel.indexRangeFrac
 			ifFrac = isel.indexFilterFrac
 			df = isel.hasDataFilter
+			kf = isel.hasIndexFilter
 		}
-		cost := WhereCost(float64(varCost), float64(req.frac), irFrac, ifFrac, df)
+		cost := WhereCost(nrows, float64(varCost), float64(req.frac), irFrac, ifFrac, kf, df)
 		cost += Cost(req.nseeks) * w.tbl.lookupCost(idx)
+		if trace.WhereOpt.On() {
+			trace.WhereOpt.Println("    candidate", idx, "scanCost", varCost,
+				"inFrac", float64(req.frac), "indexRangeFrac", irFrac,
+				"indexFilterFrac", ifFrac, "hasDataFilter", df,
+				"nseeks", req.nseeks, "cost", cost)
+		}
 		best.update(0, cost, bestIdx{index: idx, idxSel: isel})
+		// Cursors would have to rebuild the bloom on each transaction change.
+		// Group Selects may read too little to justify a full bloom build.
+		if mode == CursorMode || req.use == ReqGroup {
+			trace.WhereOpt.Println("    bloom not applicable to", mode, req)
+			continue
+		}
+		for _, bloomSel := range w.idxSels {
+			if slices.Equal(idx, bloomSel.index) {
+				continue
+			}
+			fixcost, varcost := WhereCost2(nrows, float64(varCost),
+				float64(req.frac), bloomSel.indexRangeFrac, bloomSel.indexFilterFrac,
+				irFrac, ifFrac, w.combinedIndexFrac(isel, bloomSel), bloomSel.hasIndexFilter, kf, df)
+			varcost += Cost(req.nseeks) * w.tbl.lookupCost(idx)
+			if trace.WhereOpt.On() {
+				trace.WhereOpt.Println("    candidate", idx,
+					"bloom", bloomSel.index, "buildKeyFilter", bloomSel.hasIndexFilter,
+					"bloom indexRangeFrac", bloomSel.indexRangeFrac,
+					"bloom indexFilterFrac", bloomSel.indexFilterFrac,
+					"cost", fixcost, varcost, "total", fixcost+varcost)
+			}
+			best.update(fixcost, varcost,
+				bestIdx{index: idx, idxSel: isel, bloomSel: bloomSel})
+		}
 	}
 	if best.none() {
+		trace.WhereOpt.Println("    no index satisfies requirement")
 		return impossible, impossible, nil
 	}
-	return 0, best.varcost, &whereApproach{index: best.data.index,
-		cost: best.varcost, idxSel: best.data.idxSel, mode: mode}
+	if trace.WhereOpt.On() {
+		var bloom []string
+		if best.data.bloomSel != nil {
+			bloom = best.data.bloomSel.index
+		}
+		trace.WhereOpt.Println("    chosen", best.data.index, "bloom", bloom,
+			"cost", best.fixcost, best.varcost, "total", best.cost())
+	}
+	return best.fixcost, best.varcost, &whereApproach{index: best.data.index,
+		cost: best.fixcost + best.varcost, idxSel: best.data.idxSel,
+		bloomSel: best.data.bloomSel, mode: mode}
 }
 
 func (w *Where) optWhereLookup(mode Mode, req Require) (Cost, Cost, any) {
@@ -574,12 +717,18 @@ func (w *Where) optWhereLookup(mode Mode, req Require) (Cost, Cost, any) {
 	for idxi, idx := range w.tbl.indexes {
 		if w.tbl.uniqueForLookup(idxi) && indexCovered(idx, req.cols, w.fixed) {
 			varcost := Cost(req.nseeks) * w.tbl.lookupCostI(idxi)
+			trace.WhereOpt.Println("    lookup candidate", idx, "nseeks", req.nseeks,
+				"cost", varcost)
 			best.update(0, varcost, idx)
+		} else {
+			trace.WhereOpt.Println("    lookup index", idx, "not unique or not covered")
 		}
 	}
 	if best.none() {
+		trace.WhereOpt.Println("    no lookup index satisfies requirement")
 		return impossible, impossible, nil
 	}
+	trace.WhereOpt.Println("    chosen lookup", best.data, "cost", best.varcost)
 	return 0, best.varcost, &whereApproach{index: best.data, cost: best.varcost, mode: mode}
 }
 
@@ -608,7 +757,6 @@ func (w *Where) optInit() {
 			}
 		}
 		w.idxSels = w.perIndex()
-		// fmt.Println("idxSels", w.idxSels)
 	}
 	// detect singleton when fixed covers a key (for non-Table sources).
 	// Required so we don't pick an index with extra columns
@@ -627,7 +775,7 @@ func (w *Where) optInit() {
 	w.optInited = optInitYes
 }
 
-func WhereCost(cost, inFrac, irFrac, ifFrac float64, df bool) Cost {
+func WhereCost(nrows int, cost, inFrac, irFrac, ifFrac float64, kf, df bool) Cost {
 	// Model the cost of reading via a particular index.
 	// We have 3 potential filter stages:
 	// 1. Index Range (irFrac)
@@ -639,24 +787,110 @@ func WhereCost(cost, inFrac, irFrac, ifFrac float64, df bool) Cost {
 		return 0
 	}
 
-	// index range
-	cost *= irFrac
+	// The full scan already includes offset iteration. Only record access
+	// is reduced by index filtering; key materialization is additional.
+	indexCost := float64(nrows) * whereOffsetCost
+	dataCost := max(0, cost-indexCost) * ifFrac
+	if kf {
+		indexCost = float64(nrows) * whereKeyCost
+	}
+	cost = irFrac * (indexCost + dataCost)
 
-	// index filter
-	indexCost := .2 * cost
-	dataCost := .8 * cost * ifFrac
-	cost = indexCost + dataCost
-
-	// data filter (dfFrac) does NOT affect cost (other than pessimism)
+	// data filter (df) does NOT affect cost (other than pessimism)
 	// because you still have to read everything
 
 	// apply inFrac
 	if ifFrac < 1 || df {
-		inFrac = .25 + (.75 * inFrac) // pessimistic guard
+		inFrac = wherePessimisticGuard(inFrac)
 	}
 	cost *= inFrac
 
 	return int(math.Round(cost))
+}
+
+// combinedIndexFrac counts predicates shared by the two indexes only once.
+func (w *Where) combinedIndexFrac(main, bloom *idxSel) float64 {
+	bloomFrac := bloom.indexRangeFrac * bloom.indexFilterFrac
+	if main == nil {
+		return bloomFrac
+	}
+	pair := [2]*idxSel{main, bloom}
+	if frac, ok := w.combinedFracs[pair]; ok {
+		return frac
+	}
+	mainFrac := main.indexRangeFrac * main.indexFilterFrac
+	overlap := false
+	for _, col := range main.index {
+		if slices.Contains(bloom.index, col) &&
+			(w.colSpans[col] != nil || slices.Contains(w.unspanable, col)) {
+			overlap = true
+			break
+		}
+	}
+	if !overlap {
+		return damp2(bloomFrac, mainFrac)
+	}
+	// Keep the more selective index's probe estimate, and use column stats
+	// for the remaining predicates in the union of the indexes.
+	minFracSel, maxFracSel := main, bloom
+	if bloomFrac < mainFrac {
+		minFracSel, maxFracSel = maxFracSel, minFracSel
+	}
+	addsFilter := false
+	for _, col := range maxFracSel.index {
+		if (w.colSpans[col] != nil || slices.Contains(w.unspanable, col)) &&
+			!slices.Contains(minFracSel.index, col) {
+			addsFilter = true
+			break
+		}
+	}
+	if !addsFilter {
+		// The more selective index already covers all predicates in both indexes.
+		return min(bloomFrac, mainFrac)
+	}
+	combined := *minFracSel
+	combined.index = set.Union(minFracSel.index, maxFracSel.index)
+	combined.calcFracs(w.colFracs, w.colSpans, w.unspanable, 0)
+	frac := min(bloomFrac, mainFrac, combined.indexRangeFrac*combined.indexFilterFrac)
+	if w.combinedFracs == nil {
+		w.combinedFracs = make(map[[2]*idxSel]float64)
+	}
+	w.combinedFracs[pair] = frac
+	return frac
+}
+
+// WhereCost2 separates the full Bloom filter build from the second scan.
+// combinedFrac is the selectivity of both indexes with shared predicates counted once.
+func WhereCost2(nrows int, cost2, inFrac, irFrac1, ifFrac1, irFrac2, mainIfFrac,
+	combinedFrac float64, kf1, kf2, df bool) (Cost, Cost) {
+	if inFrac == 0 {
+		return 0, 0
+	}
+	entryCost := float64(whereOffsetCost)
+	if kf1 {
+		entryCost = whereKeyCost
+	}
+	fixcost := Cost(math.Round(float64(nrows) * entryCost * irFrac1))
+	nOffsets := float64(nrows) * irFrac1 * ifFrac1
+	fixcost += bloomBaseCost + Cost(math.Round(bloomAddCost*nOffsets))
+	ifFrac2 := 1.0
+	if irFrac2 > 0 {
+		ifFrac2 = combinedFrac / irFrac2
+	}
+	varcost := WhereCost(nrows, cost2, inFrac, irFrac2, ifFrac2, false, df)
+	if ifFrac2 < 1 || df {
+		inFrac = wherePessimisticGuard(inFrac)
+	}
+	// Has runs before the main index filter, even for offsets it rejects.
+	nProbes := float64(nrows) * irFrac2 * inFrac
+	if kf2 && irFrac2*mainIfFrac > 0 {
+		// Estimate Bloom survivors before the main key filter, retaining
+		// combined selectivity's treatment of overlapping predicates.
+		bloomPassFrac := min(1.0, combinedFrac/(irFrac2*mainIfFrac))
+		varcost += Cost(math.Round((whereKeyCost - whereOffsetCost) * nProbes * bloomPassFrac))
+	}
+	varcost += Cost(math.Round(bloomHasCost * nProbes))
+	return fixcost, varcost
 }
 
 func (w *Where) getIdxSel(index []string) *idxSel {
@@ -681,30 +915,55 @@ func (w *Where) setApproach(req Require, approach any, tran QueryTran) {
 		w.srcIndex = req.cols
 		w.tbl = nil
 	} else {
-		ap := approach.(*whereApproach)
-		w.tbl.SetIndex(ap.index, ap.mode)
-		w.srcIndex = ap.index
-		if ap.idxSel != nil {
-			w.ixCtx.cols = ap.index
-			w.ixCtx.encodes = w.tbl.IndexEncodes(ap.index)
-			w.idxSelBase = ap.idxSel
-			w.idxSelActive = w.idxSelBase
-			w.indexFilter, w.dataFilter = w.splitExpr(ap.index)
-			w.tbl.setCost(float64(req.frac)*ap.idxSel.indexRangeFrac, 0, ap.cost)
-			w.idxSelPos = -1
-		} else {
-			w.tbl.setCost(float64(req.frac), 0, ap.cost)
-		}
+		w.setApproachTable(approach, req)
 	}
 	w.header = w.source.Header()
 	w.rowCtx.Hdr = w.header
 }
 
-func (w *Where) splitExpr(index []string) (indexFilter, dataFilter ast.Expr) {
-	is := w.idxSelBase
-	// fmt.Println("idxSel:", is)
+func (w *Where) setApproachTable(approach any, req Require) {
+	ap := approach.(*whereApproach)
+	if trace.WhereOpt.On() {
+		var bloom []string
+		if ap.bloomSel != nil {
+			bloom = ap.bloomSel.index
+		}
+		trace.WhereOpt.Println("    setApproach", w.tbl.Name(), ap.mode, req,
+			"index", ap.index, "Bloom", bloom, "cost", ap.cost)
+	}
+	w.tbl.SetIndex(ap.index, ap.mode)
+	w.srcIndex = ap.index
+	w.bloomSel = ap.bloomSel
+	w.bloom = nil
+	isel := ap.idxSel
+	if w.bloomSel != nil {
+		w.bloomCtx = ixContext{cols: w.bloomSel.index,
+			encodes: w.tbl.IndexEncodes(w.bloomSel.index)}
+		w.bloomFilter, _ = w.splitExpr(w.bloomSel)
+		if isel == nil {
+			isel = &idxSel{index: ap.index,
+				encoded:      w.tbl.IndexEncodes(ap.index),
+				mode:         w.tbl.schema.Indexes[w.tbl.iIndex].Mode,
+				prefixRanges: []pointRange{pointRange(iface.All)}, indexRangeFrac: 1}
+		}
+	}
+	if isel != nil {
+		w.ixCtx.cols = ap.index
+		w.ixCtx.encodes = w.tbl.IndexEncodes(ap.index)
+		w.idxSelBase = isel
+		w.idxSelActive = w.idxSelBase
+		// Bloom filters have false positives, so retain their expressions.
+		w.indexFilter, w.dataFilter = w.splitExpr(isel)
+		w.tbl.setCost(float64(req.frac)*isel.indexRangeFrac, 0, ap.cost)
+		w.idxSelPos = -1
+	} else {
+		w.tbl.setCost(float64(req.frac), 0, ap.cost)
+	}
+}
+
+func (w *Where) splitExpr(is *idxSel) (indexFilter, dataFilter ast.Expr) {
+	index := is.index
 	rangeCols := is.RangeCols()
-	// fmt.Println("rangeCols:", rangeCols)
 
 	var ie, de []ast.Expr
 	for _, e := range w.expr.Exprs {
@@ -720,12 +979,30 @@ func (w *Where) splitExpr(index []string) (indexFilter, dataFilter ast.Expr) {
 			ie = append(ie, e)
 		}
 	}
-	// fmt.Println("indexFilter:", ie)
-	// fmt.Println("dataFilter:", de)
-	return exprs(ie), exprs(de)
+	return andExpr(ie), andExpr(de)
 }
 
-func exprs(exprs []ast.Expr) ast.Expr {
+// setIndexCoverage mirrors splitExpr without building the filter expressions.
+// exprCols is Columns() for each w.expr.Exprs.
+// It may set coveredExprs and hasIndexFilter.
+func (w *Where) setIndexCoverage(is *idxSel, exprCols [][]string) {
+	for ei, ecols := range exprCols {
+		if len(ecols) == 1 && !slices.Contains(w.unspanable, ecols[0]) {
+			if i := slices.Index(is.index, ecols[0]); i >= 0 &&
+				(i < is.prefixLen ||
+					(i >= is.skipStart && i < is.skipStart+is.skipLen)) {
+				is.coveredExprs = append(is.coveredExprs, ei)
+				continue // covered by index range
+			}
+		}
+		if set.HasSubset(is.index, ecols) {
+			is.coveredExprs = append(is.coveredExprs, ei)
+			is.hasIndexFilter = true
+		}
+	}
+}
+
+func andExpr(exprs []ast.Expr) ast.Expr {
 	if len(exprs) == 0 {
 		return nil
 	} else if len(exprs) == 1 {
@@ -742,17 +1019,20 @@ var MakeSuTran func(qt QueryTran) *SuTran
 func (w *Where) Get(th *Thread, dir Dir) Row {
 	defer func(t uint64) { w.tget += tsc.Read() - t }(tsc.Read())
 	if w.selConflict || w.eof {
-		return nil
+		return Row{}
+	}
+	if w.bloomSel != nil && w.bloom == nil {
+		w.buildBloom(th)
 	}
 	// apply the non-indexed filtering
 	for {
 		row := w.get(th, dir)
 		if w.filter(th, row) {
 			w.nOut++
-			if row == nil {
+			if row.Eof() {
 				w.eof = true
 				w.slowQueries()
-				return nil
+				return Row{}
 			}
 			w.ngets++
 			return row
@@ -770,13 +1050,13 @@ func (w *Where) get(th *Thread, dir Dir) Row {
 	for {
 		if w.idxSelPos != -1 && w.idxSelPos < len(w.idxSelActive.prefixRanges) &&
 			w.curPtrng.isRange() {
-			if row := w.getFilter(th, dir); row != nil {
+			if row := w.getFilter(th, dir); !row.Eof() {
 				w.nIn++
 				return row
 			}
 		}
 		if !w.advance(dir) {
-			return nil // eof
+			return Row{} // eof
 		}
 		if w.curPtrng.isRange() {
 			if w.idxSelActive.skipLen > 0 {
@@ -790,7 +1070,9 @@ func (w *Where) get(th *Thread, dir Dir) Row {
 			// points bypass GetFilter, so apply the indexFilter to the key here
 			// (only if the key exists, otherwise it may be malformed garbage
 			// from sels that the index expression cannot evaluate)
-			if row := w.tbl.LookupRaw(w.curPtrng.Org); row != nil &&
+			if row := w.tbl.LookupRaw(w.curPtrng.Org); !row.Eof() &&
+				(w.bloom == nil ||
+					w.bloom.Has(db19.RecToOff(w.t.GetStore(), row.Get(0)))) &&
 				(w.indexFilter == nil || w.ixFilter(th, w.curPtrng.Org)) {
 				w.nIn++
 				return row
@@ -807,18 +1089,59 @@ func (w *Where) ixFilter(th *Thread, key string) bool {
 }
 
 func (w *Where) getFilter(th *Thread, dir Dir) Row {
-	var filterFunc func(string) bool
+	var filterFunc func(string, uint64) bool
 	if w.indexFilter != nil {
-		filterFunc = func(key string) bool {
+		filterFunc = func(key string, _ uint64) bool {
 			return w.ixFilter(th, key)
 		}
 	}
-	return w.tbl.GetFilter(dir, filterFunc)
+	var offFilter func(uint64) bool
+	if w.bloom != nil {
+		offFilter = w.bloom.Has
+	}
+	return w.tbl.GetFilter(dir, offFilter, filterFunc)
+}
+
+func (w *Where) buildBloom(th *Thread) {
+	tbl := w.tbl.Clone()
+	tbl.iter = nil // the bloom scan must not move the ordered scan's cursor
+	tbl.SetIndex(w.bloomSel.index, ReadMode)
+	nrows, _ := tbl.Nrows()
+	sizeHint := int(math.Ceil(float64(nrows) * w.bloomSel.indexRangeFrac *
+		w.bloomSel.indexFilterFrac))
+	bloom := blkbloom.New(sizeHint)
+	w.bloomCtx.th = th
+	defer func() { w.bloomCtx.th = nil }()
+	for _, pr := range w.bloomSel.prefixRanges {
+		if pr.isPoint() {
+			tbl.SelectRaw(pr.Org, pr.Org+"\x00")
+		} else if w.bloomSel.skipLen > 0 {
+			tbl.SelectSkipScan(iface.Range(pr), iface.Range(w.bloomSel.skipRange),
+				w.bloomSel.skipStart)
+		} else {
+			tbl.SelectRaw(pr.Org, pr.End)
+		}
+		if w.bloomFilter == nil {
+			tbl.GetFilter(Next, func(off uint64) bool {
+				bloom.Add(off)
+				return false // only offsets are needed, not data records
+			}, nil)
+			continue
+		}
+		tbl.GetFilter(Next, nil, func(key string, off uint64) bool {
+			w.bloomCtx.key = key
+			if w.bloomFilter.Eval(&w.bloomCtx) == True {
+				bloom.Add(off)
+			}
+			return false // only offsets are needed, not data records
+		})
+	}
+	w.bloom = bloom
 }
 
 // filter applies singleSels and the dataFilter expression
 func (w *Where) filter(th *Thread, row Row) bool {
-	if row == nil {
+	if row.Eof() {
 		return true
 	}
 	if w.singleSels != nil &&
@@ -838,7 +1161,7 @@ func (w *Where) filterExpr(th *Thread, row Row, expr ast.Expr) bool {
 	}
 	w.rowCtx.Th = th
 	w.rowCtx.Row = row
-	defer func() { w.rowCtx.Th, w.rowCtx.Row = nil, nil }()
+	defer func() { w.rowCtx.Th, w.rowCtx.Row = nil, Row{} }()
 	return expr.Eval(&w.rowCtx) == True
 }
 
@@ -898,15 +1221,7 @@ func (w *Where) Select(sels Sels) {
 	}
 
 	if w.idxSelBase == nil {
-		// add applicable fixed to sels for the source
-		// (same as Lookup) since source index may include fixed columns
-		sels = slices.Clip(sels)
-		for _, fix := range w.fixed {
-			if fix.Single() && slices.Contains(w.srcIndex, fix.col) &&
-				!sels.HasCol(fix.col) {
-				sels = append(sels, Sel{fix.col, fix.values[0]})
-			}
-		}
+		sels, _ := w.addFixedToSels(sels)
 		w.source.Select(sels)
 		return
 	}
@@ -923,7 +1238,7 @@ func (w *Where) Lookup(th *Thread, sels Sels) Row {
 	// sels (plus fixed) specify a single source row
 	w.nlooks++
 	if w.Fixed().Conflicts(sels) {
-		return nil
+		return Row{}
 	}
 	if w.fastSingle() || w.srcIndex == nil {
 		// can't use source.Lookup because cols may not cover the source index.
@@ -934,6 +1249,19 @@ func (w *Where) Lookup(th *Thread, sels Sels) Row {
 		row := getNext1(w, th)
 		return lookupFilter(w.Header(), row, sels, th, w.rowCtx.Tran)
 	}
+	sels, cloned := w.addFixedToSels(sels)
+	isels, _ := Split(cloned, sels, w.srcIndex)
+	row := lookup(w.source, isels, th, w.rowCtx.Tran)
+	if !w.filter(th, row) {
+		row = Row{}
+	}
+	return row
+}
+
+// addFixedToSels adds applicable fixed to sels for the source
+// since source index may include fixed columns.
+// Used by Select and Lookup.
+func (w *Where) addFixedToSels(sels Sels) (Sels, bool) {
 	cloned := false
 	sels = slices.Clip(sels)
 	for _, fix := range w.fixed {
@@ -943,12 +1271,7 @@ func (w *Where) Lookup(th *Thread, sels Sels) Row {
 			cloned = true // because they're clipped, append will realloc
 		}
 	}
-	isels, _ := Split(cloned, sels, w.srcIndex)
-	row := lookup(w.source, isels, th, w.rowCtx.Tran)
-	if !w.filter(th, row) {
-		row = nil
-	}
-	return row
+	return sels, cloned
 }
 
 // Split partitions sels relative to cols, returning sub-slices.

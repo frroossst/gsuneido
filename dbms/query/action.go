@@ -52,8 +52,8 @@ func (a *insertQueryAction) execute(th *Thread, ut *db19.UpdateTran) int {
 	hdr := qr.Header()
 	fields := ut.GetSchema(a.table).Columns
 	n := 0
-	for row := qr.Get(th, Next); row != nil; row = qr.Get(th, Next) {
-		rb := RecordBuilder{}
+	for row := qr.Get(th, Next); !row.Eof(); row = qr.Get(th, Next) {
+		var rb RecordBuilder
 		var tsField string
 		for _, f := range fields {
 			if f == "-" || strings.HasSuffix(f, "_deps") {
@@ -109,18 +109,19 @@ func (a *updateAction) execute(th *Thread, ut *db19.UpdateTran) int {
 	ctx := ast.RowContext{Th: th, Tran: tran, Hdr: hdr}
 	n := 0
 	prev := uint64(0)
-	for row := q.Get(th, Next); row != nil; row = q.Get(th, Next) {
+	for row := q.Get(th, Next); !row.Eof(); row = q.Get(th, Next) {
 		// avoid getting stuck on the same record
-		if row[0].Off == prev {
+		off := db19.RecToOff(ut.GetStore(), row.Get(0))
+		if off == prev {
 			continue
 		}
 		ctx.Row = row
-		r := SuRecordFromRow(row, hdr, table, tran)
+		r := SuRecordFromRow(row, hdr, table, tran, off)
 		for i, col := range a.cols {
-			r.Put(th, SuStr(col), a.exprs[i].Eval(&ctx))
+			r.Put(th, StrVal(col), a.exprs[i].Eval(&ctx))
 		}
 		newrec := r.ToRecord(th, hdr)
-		prev = ut.Update(th, table, row[0].Off, newrec)
+		prev = ut.Update(th, table, off, newrec)
 		n++
 	}
 	return n
@@ -145,22 +146,14 @@ func (a *deleteAction) execute(th *Thread, ut *db19.UpdateTran) int {
 	}
 	n := 0
 	prev := uint64(0)
-	for row := q.Get(th, Next); row != nil; row = q.Get(th, Next) {
-		if row[0].Off == prev {
+	for row := q.Get(th, Next); !row.Eof(); row = q.Get(th, Next) {
+		off := db19.RecToOff(ut.GetStore(), row.Get(0))
+		if off == prev {
 			continue
 		}
-		prev = row[0].Off
-		ut.Delete(th, table, row[0].Off)
+		prev = off
+		ut.Delete(th, table, off)
 		n++
 	}
 	return n
-
-	// offs := []uint64{}
-	// for row := q.Get(th, Next); row != nil; row = q.Get(th, Next) {
-	// 	offs = append(offs, row[0].Off)
-	// }
-	// for _, off := range offs {
-	// 	ut.Delete(table, off)
-	// }
-	// return len(offs)
 }

@@ -62,7 +62,7 @@ func HttpClient2(th *Thread, args []Value) Value {
 var _ = builtin(HttpsClient, `(method :string, url :string,
 	content = '', header = #(), timeout = 60, block = false) :void|object`)
 
-// HttpsClient makes an HTTPS request embedded cert
+// HttpsClient makes an HTTPS request using the embedded cert
 func HttpsClient(th *Thread, args []Value) Value {
 	guardSandbox("HttpsClient")
 	caCertPool := x509.NewCertPool()
@@ -70,9 +70,14 @@ func HttpsClient(th *Thread, args []Value) Value {
 	if !ok {
 		panic("Failed to append embedded cert to pool")
 	}
+	cert, err := tls.X509KeyPair(dbms.ClientCert, dbms.ClientKey)
+	if err != nil {
+		panic("Failed to load embedded client key pair: " + err.Error())
+	}
 	config := &tls.Config{
-		RootCAs:    caCertPool,
-		ServerName: "localhost", // Must match CN or SAN
+		RootCAs:      caCertPool,
+		ServerName:   "localhost", // Must match CN or SAN
+		Certificates: []tls.Certificate{cert},
 	}
 	client := &http.Client{
 		Transport: &http.Transport{
@@ -81,6 +86,9 @@ func HttpsClient(th *Thread, args []Value) Value {
 	}
 	method := ToStr(args[0])
 	url := ToStr(args[1])
+	if len(url) < 8 || !strings.EqualFold(url[:8], "https://") {
+		panic("HttpsClient: URL must start with 'https://', got " + url)
+	}
 	var rdr io.Reader
 	if isFunction(args[2]) {
 		rdr = &reader{th: th, fn: args[2]}
@@ -119,7 +127,7 @@ func addHeader(header http.Header, h Value) (contentLength int64) {
 		it := hdr.Iter2(false, true)
 		for k, v := it(); k != nil; k, v = it() {
 			key := strings.ReplaceAll(ToStr(k), "_", "-")
-			if str.EqualCI(key, "Content-Length") {
+			if str.EqualIgnoreCase(key, "Content-Length") {
 				contentLength = int64(ToInt(v))
 			}
 			if vals, ok := v.ToContainer(); ok {
@@ -193,19 +201,19 @@ func (hr *suHttpResponse) Get(_ *Thread, k Value) Value {
 	case "status":
 		return IntVal(hr.resp.StatusCode)
 	case "proto":
-		return SuStr(hr.resp.Proto)
+		return StrVal(hr.resp.Proto)
 	case "header": // DEPRECATED
 		var sb strings.Builder
 		fmt.Fprintln(&sb, hr.resp.Proto, hr.resp.Status)
 		hr.resp.Header.Write(&sb)
-		return SuStr(sb.String())
+		return StrVal(sb.String())
 	case "content", "body":
-		return SuStr(hr.body)
+		return StrVal(hr.body)
 	default:
 		key = strings.ReplaceAll(key, "_", "-")
 		v := hr.resp.Header[key]
 		if len(v) == 1 {
-			return SuStr(v[0])
+			return StrVal(v[0])
 		} else if len(v) > 1 {
 			return SuObjectOfStrs(v)
 		}
@@ -226,7 +234,7 @@ func resp_Read(this Value, a Value) Value {
 	buf := make([]byte, n)
 	nr, err := rdr.Read(buf)
 	if nr > 0 {
-		return SuStr(hacks.BStoS(buf[:nr]))
+		return StrVal(hacks.BStoS(buf[:nr]))
 	}
 	if err != nil {
 		if err == io.EOF {

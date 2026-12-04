@@ -12,7 +12,9 @@ import (
 	"github.com/apmckinlay/gsuneido/db19"
 	"github.com/apmckinlay/gsuneido/db19/stor"
 	qry "github.com/apmckinlay/gsuneido/dbms/query"
+	"github.com/apmckinlay/gsuneido/options"
 	"github.com/apmckinlay/gsuneido/util/assert"
+	"github.com/apmckinlay/gsuneido/util/regex"
 )
 
 func TestGetQuery(t *testing.T) {
@@ -62,8 +64,8 @@ func TestGetWhere(t *testing.T) {
 
 	// Multiple fields - check structure
 	obj4 := &SuObject{}
-	obj4.Set(SuStr1("a"), SuInt(1))
-	obj4.Set(SuStr1("b"), SuInt(2))
+	obj4.Set(StrVal("a"), SuInt16(1))
+	obj4.Set(StrVal("b"), SuInt16(2))
 	w := getWhere(obj4)
 	assert.T(t).True(strings.HasPrefix(w, "where "))
 	assert.T(t).True(strings.Contains(w, "\nand "))
@@ -158,9 +160,9 @@ func TestGetOnlyUniqueIndex(t *testing.T) {
 	db := db19.CreateDb(stor.HeapStor(8192))
 	db19.StartConcur(db, 50*time.Millisecond)
 	defer db.Close()
-	qry.DoAdmin(db, "create tmp (k, u, data) key(k) index unique(u)", nil)
+	qry.DoAdminTest(db, "create tmp (k, u, data) key(k) index unique(u)")
 	act := func(action string) {
-		ut := db.NewUpdateTran()
+		ut := db.NewUpdateTran(AllPerms)
 		defer ut.Commit()
 		qry.DoAction(nil, ut, action)
 	}
@@ -168,19 +170,19 @@ func TestGetOnlyUniqueIndex(t *testing.T) {
 	act("insert { k: 2, u: '', data: 'second' } into tmp")
 	act("insert { k: 3, u: 'x', data: 'third' } into tmp")
 
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	defer tran.Complete()
 	th := &Thread{}
 	ob := &SuObject{}
 	ob.Set(SuStr("query"), SuStr("tmp"))
-	ob.Set(SuStr1("u"), SuStr1("x"))
-	row, hdr, _ := get(th, tran, ob, Only)
+	ob.Set(StrVal("u"), StrVal("x"))
+	row, hdr, _, _ := get(th, tran, ob, Only)
 	assert.T(t).Msg("get Only u=x").
 		This(AsStr(row.GetVal(hdr, "u", nil, nil))).Is("x")
 	assert.T(t).This(AsStr(row.GetVal(hdr, "k", nil, nil))).Is("3")
 
 	// verify it uses the unique index for the Lookup
-	tbl := qry.NewTable(tran, "tmp").(*qry.Table)
+	tbl := qry.NewTable(tran, "tmp")
 	sels := Sels{qry.NewSel("u", Pack(SuStr("x")))}
 	single, strat, getfn := getIndex(th, tran, tbl, sels, Only)
 	assert.T(t).Msg("single").True(single)
@@ -198,20 +200,20 @@ func TestGetOnlyUniqueIndexEmpty(t *testing.T) {
 	db := db19.CreateDb(stor.HeapStor(8192))
 	db19.StartConcur(db, 50*time.Millisecond)
 	defer db.Close()
-	qry.DoAdmin(db, "create tmp (k, u, data) key(k) index unique(u)", nil)
+	qry.DoAdminTest(db, "create tmp (k, u, data) key(k) index unique(u)")
 	act := func(action string) {
-		ut := db.NewUpdateTran()
+		ut := db.NewUpdateTran(AllPerms)
 		defer ut.Commit()
 		qry.DoAction(nil, ut, action)
 	}
 	act("insert { k: 1, u: '', data: 'first' } into tmp")
 	act("insert { k: 2, u: '', data: 'second' } into tmp")
 
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	defer tran.Complete()
 	th := &Thread{}
-	tbl := qry.NewTable(tran, "tmp").(*qry.Table)
-	sels := Sels{qry.NewSel("u", Pack(SuStr("")))}
+	tbl := qry.NewTable(tran, "tmp")
+	sels := Sels{qry.NewSel("u", "")}
 	single, strat, getfn := getIndex(th, tran, tbl, sels, Only)
 	assert.T(t).Msg("not single").True(!single)
 	assert.T(t).Msg("strategy").
@@ -301,7 +303,7 @@ func TestFormatFieldsVals(t *testing.T) {
 	test(Sels{qry.NewSel("name", Pack(SuStr("John")))}, `name: "John"`)
 
 	// Multiple fields
-	test(Sels{qry.NewSel("name", Pack(SuStr("John"))), qry.NewSel("age", Pack(SuInt(30)))}, `name: "John", age: 30`)
+	test(Sels{qry.NewSel("name", Pack(SuStr("John"))), qry.NewSel("age", Pack(SuInt16(30)))}, `name: "John", age: 30`)
 
 	// Empty
 	test(Sels{}, "")
@@ -311,10 +313,10 @@ func TestGetSchema(t *testing.T) {
 	db := db19.CreateDb(stor.HeapStor(8192))
 	db19.StartConcur(db, 50*time.Millisecond)
 	defer db.Close()
-	qry.DoAdmin(db, "create tmp (k, u, data, Foo) key(k) index unique(u)", nil)
-	qry.DoAdmin(db, "view myview = tmp", nil)
+	qry.DoAdminTest(db, "create tmp (k, u, data, Foo) key(k) index unique(u)")
+	qry.DoAdminTest(db, "view myview = tmp")
 
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	defer tran.Complete()
 	th := &Thread{}
 
@@ -326,12 +328,12 @@ func TestGetSchema(t *testing.T) {
 		for _, sel := range sels {
 			ob.Set(SuStr(sel[0]), SuStr(sel[1]))
 		}
-		row, hdr, _ := get(th, tran, ob, Only)
+		row, hdr, _, _ := get(th, tran, ob, Only)
 		return row, hdr
 	}
 	val := func(row Row, hdr *Header, col string) string {
 		t.Helper()
-		if row == nil {
+		if row.Eof() {
 			return "<nil>"
 		}
 		return AsStr(row.GetVal(hdr, col, nil, nil))
@@ -343,7 +345,7 @@ func TestGetSchema(t *testing.T) {
 	row, hdr = test("tables", [2]string{"table", "tables"})
 	assert.T(t).Msg("tables tables").This(val(row, hdr, "table")).Is("tables")
 	row, _ = test("tables", [2]string{"table", "nosuch"})
-	assert.T(t).Msg("tables nosuch").This(row).Is(nil)
+	assert.T(t).Msg("tables nosuch").That(row.Eof())
 
 	// columns - regular, derived (uncapitalized), virtual, and nonexistent
 	row, hdr = test("columns", [2]string{"table", "tmp"}, [2]string{"column", "u"})
@@ -353,26 +355,28 @@ func TestGetSchema(t *testing.T) {
 		This(val(row, hdr, "column")).Is("foo")
 	assert.T(t).Msg("columns tmp foo field").This(val(row, hdr, "field")).Is("-1")
 	row, _ = test("columns", [2]string{"table", "tmp"}, [2]string{"column", "nosuch"})
-	assert.T(t).Msg("columns tmp nosuch").This(row).Is(nil)
-	row, hdr = test("columns", [2]string{"table", "tables"}, [2]string{"column", "nrows"})
-	assert.T(t).Msg("columns tables nrows (virtual)").
+	assert.T(t).Msg("columns tmp nosuch").That(row.Eof())
+	row, hdr = test("columns", [2]string{"table", "columns"}, [2]string{"column", "column"})
+	assert.T(t).Msg("columns columns column (virtual)").
 		This(val(row, hdr, "field")).Is("1")
 	row, _ = test("columns", [2]string{"table", "nosuch"}, [2]string{"column", "x"})
-	assert.T(t).Msg("columns nosuch (no panic)").This(row).Is(nil)
+	assert.T(t).Msg("columns nosuch (no panic)").That(row.Eof())
 
-	// indexes - key, unique index, and nonexistent table
+	// indexes - key, unique index, virtual, and nonexistent table
 	row, hdr = test("indexes", [2]string{"table", "tmp"}, [2]string{"columns", "k"})
 	assert.T(t).Msg("indexes tmp k").This(val(row, hdr, "key")).Is("true")
 	row, hdr = test("indexes", [2]string{"table", "tmp"}, [2]string{"columns", "u"})
 	assert.T(t).Msg("indexes tmp u").This(val(row, hdr, "key")).Is("u")
+	row, hdr = test("indexes", [2]string{"table", "indexes"}, [2]string{"columns", "table,columns"})
+	assert.T(t).Msg("indexes indexes (virtual)").This(val(row, hdr, "key")).Is("true")
 	row, _ = test("indexes", [2]string{"table", "nosuch"}, [2]string{"columns", "x"})
-	assert.T(t).Msg("indexes nosuch (no panic)").This(row).Is(nil)
+	assert.T(t).Msg("indexes nosuch (no panic)").That(row.Eof())
 
 	// views
 	row, hdr = test("views", [2]string{"view_name", "myview"})
 	assert.T(t).Msg("views myview").This(val(row, hdr, "view_definition")).Is("tmp")
 	row, _ = test("views", [2]string{"view_name", "nosuch"})
-	assert.T(t).Msg("views nosuch").This(row).Is(nil)
+	assert.T(t).Msg("views nosuch").That(row.Eof())
 }
 
 // TestGetSchemaNoSels verifies that querying a schema table with no sels
@@ -382,9 +386,9 @@ func TestGetSchemaNoSels(t *testing.T) {
 	db := db19.CreateDb(stor.HeapStor(8192))
 	db19.StartConcur(db, 50*time.Millisecond)
 	defer db.Close()
-	qry.DoAdmin(db, "create tmp (k, u, data) key(k) index unique(u)", nil)
+	qry.DoAdminTest(db, "create tmp (k, u, data) key(k) index unique(u)")
 
-	tran := db.NewReadTran()
+	tran := db.NewReadTran(AllPerms)
 	defer tran.Complete()
 	th := &Thread{}
 
@@ -392,12 +396,66 @@ func TestGetSchemaNoSels(t *testing.T) {
 		t.Helper()
 		ob := &SuObject{}
 		ob.Add(SuStr(table))
-		row, hdr, _ := get(th, tran, ob, dir)
+		row, hdr, _, _ := get(th, tran, ob, dir)
 		assert.T(t).Msg(table, " ", dir, " hdr").This(hdr != nil).Is(exists)
-		assert.T(t).Msg(table, " ", dir, " row").This(row != nil).Is(exists)
+		assert.T(t).Msg(table, " ", dir, " row").This(!row.Eof()).Is(exists)
 	}
 	for _, table := range []string{"tables", "columns", "indexes", "views", "dbstats"} {
 		test(table, Any, table != "views" && table != "dbstats")
 		test(table, Strat, true)
 	}
+}
+
+// TestGetSchemaNotFound verifies that QueryEmpty? on a schema table select
+// that matches nothing is handled by the fast path rather than falling back
+// to the normal path, which would scan the whole (virtual) table and emit a
+// slow query warning.
+func TestGetSchemaNotFound(t *testing.T) {
+	db := db19.CreateDb(stor.HeapStor(8192))
+	db19.StartConcur(db, 50*time.Millisecond)
+	defer db.Close()
+	qry.DoAdminTest(db, "create tmp (k, u, data) key(k) index unique(u)")
+
+	tran := db.NewReadTran(AllPerms)
+	defer tran.Complete()
+	th := &Thread{}
+
+	ob := &SuObject{}
+	ob.Add(SuStr("columns"))
+	ob.Set(SuStr("table"), SuStr("tmp"))
+	ob.Set(SuStr("column"), SuStr("nosuch"))
+
+	// a fallback to the normal path would run a where over a full scan and
+	// emit a slow warning, so make any such warning throw
+	prevWarn := options.WarningsThrow.Load()
+	options.WarningsThrow.Store(regex.Compile("slow:"))
+	defer options.WarningsThrow.Store(prevWarn)
+	prevSlow := slow[Any]
+	slow[Any] = 0
+	defer func() { slow[Any] = prevSlow }()
+
+	row, hdr, _, _ := get(th, tran, ob, Any)
+	assert.T(t).Msg("not found").That(row.Eof())
+	assert.T(t).Msg("no header when not found").That(hdr == nil)
+}
+
+// TestGetInvalidField verifies that an invalid named argument is not silently
+// treated as "no match" by the fast path (which would ignore the nonexistent
+// column), but falls back to the normal path which reports the error.
+func TestGetInvalidField(t *testing.T) {
+	db := db19.CreateDb(stor.HeapStor(8192))
+	db19.StartConcur(db, 50*time.Millisecond)
+	defer db.Close()
+	qry.DoAdminTest(db, "create tmp (k, u, data) key(k) index unique(u)")
+
+	tran := db.NewReadTran(AllPerms)
+	defer tran.Complete()
+	th := &Thread{}
+
+	ob := &SuObject{}
+	ob.Add(SuStr("tmp"))
+	ob.Set(StrVal("k"), SuInt16(999))
+	ob.Set(StrVal("typo"), SuInt16(1))
+	assert.T(t).This(func() { get(th, tran, ob, Only) }).
+		Panics("nonexistent columns: typo")
 }

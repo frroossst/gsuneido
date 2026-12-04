@@ -83,6 +83,10 @@ func (t *Times) optimize(mode Mode, req Require) (Cost, Cost, any) {
 		return fixcost1 + fixcost2, varcost1 + varcost2
 	}
 	fixFwd, varFwd := opt(t.source1, t.source2)
+	// Unique lookups use the same source requirements in either direction.
+	if req.use == ReqUnique {
+		return fixFwd, varFwd, false
+	}
 	fixRev, varRev := opt(t.source2, t.source1)
 	fixRev += outOfOrder
 	if fixFwd+varFwd < fixRev+varRev {
@@ -102,23 +106,19 @@ func (t *Times) setApproach(req Require, approach any, tran QueryTran) {
 }
 
 func reqsForTimes(src1, src2 Query, req Require) (Require, Require) {
+	if req.use == ReqUnique {
+		return UniqueReq(set.Intersect(req.cols, src1.Columns()), req.nseeks),
+			UniqueReq(set.Intersect(req.cols, src2.Columns()), req.nseeks)
+	}
 	nrows1, _ := src1.Nrows()
 	nrows2, _ := src2.Nrows()
-	var frac2 float32
-	if nrows1 == 0 {
-		frac2 = float32(1) / float32(max(1, nrows2))
-	} else {
-		// frac2 may be > 1 since we read source2 nrows1 times
-		frac2 = req.frac * float32(nrows1)
-	}
 	req1 := req
-	req2 := NoneReq(frac2)
-	if req.use == ReqUnique {
-		req1 = UniqueReq(set.Intersect(req.cols, src1.Columns()), req.nseeks)
-		req2 = UniqueReq(set.Intersect(req.cols, src2.Columns()), req.nseeks)
-	}
-	if nrows2 == 0 {
+	// frac2 may be > 1 since we read source2 nrows1 times
+	req2 := NoneReq(req.frac * float32(nrows1))
+	if nrows1 == 0 || nrows2 == 0 {
+		// Get probes both sources once before detecting an empty product.
 		req1.frac = float32(1) / float32(max(1, nrows1))
+		req2.frac = float32(1) / float32(max(1, nrows2))
 	}
 	return req1, req2
 }
@@ -140,35 +140,35 @@ func (t *Times) Rewind() {
 func (t *Times) Get(th *Thread, dir Dir) Row {
 	defer func(t0 uint64) { t.tget += tsc.Read() - t0 }(tsc.Read())
 	if t.state.Eof() {
-		return nil
+		return Row{}
 	}
 	row2 := t.source2.Get(th, dir)
 	if t.state.Rewound() {
 		t.state = iface.Within
 		t.row1 = t.source1.Get(th, dir)
-		if t.row1 == nil || row2 == nil {
+		if t.row1.Eof() || row2.Eof() {
 			t.state = iface.Eof
-			return nil
+			return Row{}
 		}
 	}
-	if row2 != nil && t.row1 == nil {
+	if !row2.Eof() && t.row1.Eof() {
 		t.row1 = t.source1.Get(th, dir)
-		if t.row1 == nil {
+		if t.row1.Eof() {
 			t.state = iface.Eof
-			return nil
+			return Row{}
 		}
 	}
-	if row2 == nil {
+	if row2.Eof() {
 		t.row1 = t.source1.Get(th, dir)
-		if t.row1 == nil {
+		if t.row1.Eof() {
 			t.state = iface.Eof
-			return nil
+			return Row{}
 		}
 		t.source2.Rewind()
 		row2 = t.source2.Get(th, dir)
-		if row2 == nil {
+		if row2.Eof() {
 			t.state = iface.Eof
-			return nil
+			return Row{}
 		}
 	}
 	t.ngets++
@@ -187,12 +187,12 @@ func (t *Times) Lookup(th *Thread, sels Sels) Row {
 	t.nlooks++
 	sel1, sel2 := t.splitSelect(sels)
 	row1 := t.source1.Lookup(th, sel1)
-	if row1 == nil {
-		return nil
+	if row1.Eof() {
+		return Row{}
 	}
 	row2 := t.source2.Lookup(th, sel2)
-	if row2 == nil {
-		return nil
+	if row2.Eof() {
+		return Row{}
 	}
 	return JoinRows(row1, row2)
 }

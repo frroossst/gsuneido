@@ -249,6 +249,11 @@ func (u *Union) optimize(mode Mode, req Require) (Cost, Cost, any) {
 
 	// try merge versus lookup
 	fcMerge, vcMerge, appMerge := u.optMerge(mode, req)
+	// Disjoint unordered lookup uses the same source plans as merge.
+	if u.disjoint != "" && req.use == ReqNone && len(req.cols) == 0 &&
+		fcMerge+vcMerge < impossible {
+		return fcMerge, vcMerge, appMerge
+	}
 	// unionLookup interates through source1 not in source2, followed by source2.
 	// For ReqGroup that is only valid when req.cols includes a disjoint column
 	// otherwise the same req.cols values can occur on both sides
@@ -284,7 +289,7 @@ func (u *Union) optLookupDir(mode Mode, req Require) (Cost, Cost, *unionApproach
 	nseeks := req.SeekCount(nrows1)
 	req1 := req
 	if req.use == ReqUnique || req.use == ReqGroup {
-		req1 = GroupReq(req.cols, req.SelectFrac(nrows1), int32(nseeks))
+		req1 = GroupReq(req.cols, req.SelectFrac(nrows1), nseeks)
 	}
 	fc1, vc1 := Optimize(u.source1, mode, req1)
 	if fc1+vc1 >= impossible {
@@ -299,7 +304,7 @@ func (u *Union) optLookupDir(mode Mode, req Require) (Cost, Cost, *unionApproach
 			&unionApproach{strat: unionLookup, req1: req1, req2: req1}
 	}
 	// else not disjoint so we need lookups on source2
-	req2 := UniqueReq(u.source2.Columns(), int32(nseeks))
+	req2 := UniqueReq(u.source2.Columns(), nseeks)
 	fc2, vc2 := Optimize(u.source2, mode, req2)
 	if fc2+vc2 >= impossible {
 		return impossible, impossible, nil
@@ -437,8 +442,8 @@ func (u *Union) setApproach(req Require, approach any, tran QueryTran) {
 	u.source2 = SetApproach(u.source2, ap.req2, tran)
 	u.header = JoinHeaders(u.source1.Header(), u.source2.Header())
 	u.src1Only = set.Difference(u.source1.Columns(), u.source2.Columns())
-	u.empty1 = make(Row, len(u.source1.Header().Fields))
-	u.empty2 = make(Row, len(u.source2.Header().Fields))
+	u.empty1 = NilsRow(len(u.source1.Header().Fields))
+	u.empty2 = NilsRow(len(u.source2.Header().Fields))
 	u.state = iface.Rewound
 	u.src1get = u.source1.Get
 	u.src2get = u.source2.Get
@@ -455,7 +460,7 @@ func (u *Union) Rewind() {
 func (u *Union) Get(th *Thread, dir Dir) Row {
 	defer func(t uint64) { u.tget += tsc.Read() - t }(tsc.Read())
 	if u.state.Eof() {
-		return nil
+		return Row{}
 	}
 	var row Row
 	switch u.strat {
@@ -470,7 +475,7 @@ func (u *Union) Get(th *Thread, dir Dir) Row {
 	default:
 		panic(assert.ShouldNotReachHere())
 	}
-	if row != nil {
+	if !row.Eof() {
 		u.state = iface.Within
 		u.ngets++
 	} else {
@@ -488,7 +493,7 @@ func (u *Union) getLookup(th *Thread, dir Dir) Row {
 		if u.src1 {
 			for {
 				row = u.src1get(th, dir)
-				if row == nil {
+				if row.Eof() {
 					break
 				}
 				if !u.source2Has(th, row) {
@@ -496,17 +501,17 @@ func (u *Union) getLookup(th *Thread, dir Dir) Row {
 				}
 			}
 			if dir == Prev {
-				return nil
+				return Row{}
 			}
 			u.source2.Rewind() // source2 may be stuck at eof from a prior Prev
 			u.src1 = false
 		} else { // source2
 			row = u.src2get(th, dir)
-			if row != nil {
+			if !row.Eof() {
 				return JoinRows(u.empty1, row)
 			}
 			if dir == Next {
-				return nil
+				return Row{}
 			}
 			u.source1.Rewind() // source1 may be stuck at eof from a prior Next
 			u.src1 = true
@@ -534,13 +539,13 @@ func (u *Union) getMerge(th *Thread, dir Dir) (r Row) {
 
 	u.prevDir = dir
 	u.src1, u.src2 = false, false
-	if u.row1 == nil && u.row2 == nil {
+	if u.row1.Eof() && u.row2.Eof() {
 		u.src1, u.src2 = true, true
-		return nil
-	} else if u.row2 == nil {
+		return Row{}
+	} else if u.row2.Eof() {
 		u.src1 = true
 		return JoinRows(u.row1, u.empty2)
-	} else if u.row1 == nil {
+	} else if u.row1.Eof() {
 		u.src2 = true
 		return JoinRows(u.empty1, u.row2)
 	}
@@ -563,14 +568,14 @@ func (u *Union) getMerge(th *Thread, dir Dir) (r Row) {
 }
 
 func (u *Union) get1(th *Thread, dir Dir) {
-	if dir != u.prevDir && u.row1 == nil {
+	if dir != u.prevDir && u.row1.Eof() {
 		u.source1.Rewind()
 	}
 	u.row1 = u.src1get(th, dir)
 }
 
 func (u *Union) get2(th *Thread, dir Dir) {
-	if dir != u.prevDir && u.row2 == nil {
+	if dir != u.prevDir && u.row2.Eof() {
 		u.source2.Rewind()
 	}
 	u.row2 = u.src2get(th, dir)
@@ -608,13 +613,13 @@ func (u *Union) getMergeDisjoint(th *Thread, dir Dir) (r Row) {
 
 	u.prevDir = dir
 	u.src1, u.src2 = false, false
-	if u.row1 == nil && u.row2 == nil {
+	if u.row1.Eof() && u.row2.Eof() {
 		u.src1, u.src2 = true, true
-		return nil
-	} else if u.row2 == nil {
+		return Row{}
+	} else if u.row2.Eof() {
 		u.src1 = true
 		return JoinRows(u.row1, u.empty2)
-	} else if u.row1 == nil {
+	} else if u.row1.Eof() {
 		u.src2 = true
 		return JoinRows(u.empty1, u.row2)
 	}
@@ -640,17 +645,21 @@ func (u *Union) getMergeDisjoint(th *Thread, dir Dir) (r Row) {
 }
 
 func (u *Union) Select(sels Sels) {
-	// Select requires optimize with ReqGroup which requires unionMerge
-	// which requires req.cols and sels to be on common columns
-	// so we don't need to split sels
-	dbg.Assert(func() bool { return checkSels(sels, u.source1.Columns()) })
-	dbg.Assert(func() bool { return checkSels(sels, u.source2.Columns()) })
 	u.nsels++
 	u.state = iface.Rewound
-	u.src1get = u.source1.Get
-	u.src2get = u.source2.Get
-	u.source1.Select(sels)
-	u.source2.Select(sels)
+	selectSource := func(src Query) func(*Thread, Dir) Row {
+		cols := src.Columns()
+		// Missing columns have the empty value in the union result.
+		for _, sel := range sels {
+			if sel.val != "" && !slices.Contains(cols, sel.col) {
+				return func(*Thread, Dir) Row { return Row{} }
+			}
+		}
+		src.Select(selsForCols(sels, cols))
+		return src.Get
+	}
+	u.src1get = selectSource(u.source1)
+	u.src2get = selectSource(u.source2)
 }
 
 func selsForCols(sels Sels, srccols []string) Sels {
@@ -679,18 +688,18 @@ func (u *Union) Lookup(th *Thread, sels Sels) Row {
 	hdr := u.Header()
 	row1 := u.source1.Lookup(th, selsForCols(sels, u.source1.Columns()))
 	row2 := u.source2.Lookup(th, selsForCols(sels, u.source2.Columns()))
-	if row1 != nil {
+	if !row1.Eof() {
 		row1 = JoinRows(row1, u.empty2)
 		row1 = lookupFilter(hdr, row1, sels, th, u.st)
 	}
-	if row2 != nil {
+	if !row2.Eof() {
 		row2 = JoinRows(u.empty1, row2)
 		row2 = lookupFilter(hdr, row2, sels, th, u.st)
 	}
-	if row1 == nil {
+	if row1.Eof() {
 		return row2
 	}
-	if row2 == nil {
+	if row2.Eof() {
 		return row1
 	}
 	dbg.Assert(func() bool { return EqualRows(hdr, row1, hdr, row2, u.allCols, th, u.st) })
@@ -699,8 +708,8 @@ func (u *Union) Lookup(th *Thread, sels Sels) Row {
 
 func (u *Union) Simple(th *Thread) []Row {
 	// rows1 + rows2 not in rows1
-	empty1 := make(Row, len(u.source1.Header().Fields))
-	empty2 := make(Row, len(u.source2.Header().Fields))
+	empty1 := NilsRow(len(u.source1.Header().Fields))
+	empty2 := NilsRow(len(u.source2.Header().Fields))
 	rows1 := u.source1.Simple(th)
 	rows2 := u.source2.Simple(th)
 	rows := rows1

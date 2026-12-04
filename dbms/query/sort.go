@@ -35,7 +35,6 @@ func NewSort(src Query, reverse bool, order []string) *Sort {
 	sort.setNrows(src.Nrows())
 	sort.rowSiz.Set(src.rowSize())
 	sort.fast1.Set(src.fastSingle())
-	sort.singleTbl.Set(src.SingleTable())
 	return &sort
 }
 
@@ -98,7 +97,7 @@ func (sort *Sort) Get(th *Thread, dir Dir) Row {
 		dir = dir.Reverse()
 	}
 	row := sort.source.Get(th, dir)
-	if row != nil {
+	if !row.Eof() {
 		sort.ngets++
 	}
 	return row

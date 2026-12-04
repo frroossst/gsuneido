@@ -4,7 +4,6 @@
 package main
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +14,7 @@ import (
 	"runtime"
 	"runtime/metrics"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +31,9 @@ import (
 	"github.com/apmckinlay/gsuneido/util/system"
 	// sync "github.com/sasha-s/go-deadlock"
 )
+
+// only allow building on 64 bit systems
+type _ [strconv.IntSize - 64]byte
 
 var builtDate = "Jan 23 2023 12:34" // set by: go build -ldflags "-X main.builtDate=..."
 var mode = ""                       // set by: go build -ldflags "-X main.mode=gui"
@@ -49,10 +52,7 @@ var help = `options:
 	-v[ersion]
 	-w[eb][=#] (default -port + 1)`
 
-// dbmsLocal is set if running with a local/standalone database.
-var dbmsLocal *dbms.DbmsLocal
 var mainThread Thread
-var sviews Sviews
 
 var _ = AddInfo("windows.errlog", &options.ErrorLog)
 
@@ -93,7 +93,7 @@ func main() {
 
 	Libload = libload // dependency injection
 	mainThread.Name = "main"
-	mainThread.SetSviews(&sviews)
+	mainThread.SetSviews(new(Sviews))
 	MainThread = &mainThread
 
 	switch options.Action {
@@ -103,7 +103,8 @@ func main() {
 		if mode == "gui" {
 			Fatal("Please use gsport for server mode")
 		}
-		runServer()
+		mainThread.SetPerms(AllPerms)
+		runServer() // does not return
 	case "dump":
 		t := time.Now()
 		if options.Arg == "" {
@@ -186,7 +187,7 @@ func main() {
 	case "client":
 		if options.WebServer {
 			options.DbStatus.Store("")
-			startHttpStatus()
+			startHttpStatus(nil)
 		}
 		dbms.VersionMismatch = versionMismatch
 		// deliberately nil to tell libload to rely on the server
@@ -211,22 +212,20 @@ func main() {
 		}
 		Exit(0)
 	}()
-	// dependency injection of GetDbms
 	if options.Action == "client" {
 		conn := dbms.ConnectClient(options.Arg, options.Port)
 		client := dbms.NewDbmsClient(conn)
-		GetDbms = func() IDbms {
-			return client.NewSession()
-		}
+		mainThread.SetDbms(client.NewSession())
 		if mode == "gui" {
 			log.SetFlags(log.Ldate | log.Ltime | log.Lmsgprefix)
 			sendErrorLog(mainThread.Dbms(), mainThread.SessionId(""))
 		}
-	} else {
-		openDbms()
+	} else { // standalone
+		dbmsLocal := openDbms()
+		mainThread.SetDbms(dbms.Unauth(dbmsLocal))
 		if options.WebServer {
 			options.DbStatus.Store("")
-			startHttpStatus()
+			startHttpStatus(dbmsLocal)
 		}
 	}
 	if mode == "gui" {
@@ -303,8 +302,9 @@ func sendErrorLog(d IDbms, sessionId string) {
 
 // runServer does not return
 func runServer() {
-	openDbms()
-	startHttpStatus()
+	dbmsLocal := openDbms()
+	mainThread.SetDbms(dbmsLocal)
+	startHttpStatus(dbmsLocal)
 	run("Init()")
 	options.DbStatus.Store("")
 	exit.Add("stop server", stopServer)
@@ -319,15 +319,13 @@ func stopServer() {
 	exit.Progress("server stopped")
 }
 
-var db *db19.Database
-
-func openDbms() {
+func openDbms() *dbms.DbmsLocal {
 	startstop := mode != "gui" && !isTerminal(os.Stderr)
 	if startstop {
 		log.Println("start")
 	}
 	var err error
-	db, err = db19.OpenDatabase("suneido.db")
+	db, err := db19.OpenDatabase("suneido.db")
 	if errors.Is(err, fs.ErrNotExist) {
 		runCommandLine()
 		exit.Exit(0)
@@ -353,13 +351,6 @@ func openDbms() {
 	}
 	db19.StartTimestamps()
 	db19.StartConcur(db, persistInterval())
-	dbmsLocal = dbms.NewDbmsLocal(db)
-	if options.Action == "server" {
-		GetDbms = func() IDbms { return dbmsLocal }
-	} else {
-		dbms.StandaloneDbms.Store(dbms.Unauth(dbmsLocal))
-		GetDbms = func() IDbms { return dbms.StandaloneDbms.Load() }
-	}
 	exit.Add("close database", func() {
 		exit.Progress("database closing")
 		db.CloseKeepMapped() // keep mapped to avoid errors during shutdown
@@ -372,6 +363,7 @@ func openDbms() {
 		}
 	})
 	// go checkState()
+	return dbms.NewDbmsLocal(db)
 }
 
 func heapInUse() uint64 {
@@ -451,12 +443,11 @@ func repl() {
 	}
 	prompt(built)
 	prompt("Press Enter twice (i.e. blank line) to execute, q to quit")
-	r := bufio.NewReader(os.Stdin)
 	for {
 		prompt("~~~")
 		src := ""
 		for {
-			line, err := r.ReadString('\n')
+			line, err := builtin.ReadStdinLine()
 			line = strings.TrimRight(line, " \t\r\n")
 			if line == "q" || (err != nil && (err != io.EOF || src == "")) {
 				return
@@ -489,8 +480,11 @@ func eval(src string) {
 	fn := v.(*SuFunc)
 	// fmt.Println(DisasmMixed(fn, src))
 
+	perms := mainThread.Perms()
+	sviews := mainThread.Sviews()
 	mainThread.Reset()
-	mainThread.SetSviews(&sviews)
+	mainThread.SetPerms(perms)
+	mainThread.SetSviews(sviews)
 	result := mainThread.Call(fn)
 	if result != nil {
 		fmt.Println(WithType(result)) // NOTE: doesn't use ToString

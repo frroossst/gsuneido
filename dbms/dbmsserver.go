@@ -175,7 +175,7 @@ func newServerConn(dbms *DbmsLocal, conn net.Conn, config *tls.Config) {
 }
 
 func serverVersionMismatch(dbms *DbmsLocal, conn net.Conn) {
-	rt := dbms.db.NewReadTran()
+	rt := dbms.db.NewReadTran(AllPerms)
 	def := dbms.LibGet1(rt, "stdlib", "VersionMismatch", nil)
 	if len(def) > 2 {
 		Fatal("VersionMismatch must have a single definition")
@@ -228,6 +228,8 @@ func doRequest(wb *mux.WriteBuf, th *Thread, id uint64, req []byte) {
 	ss.WriteBuf = wb
 	th.SetSession(ss.sessionId.Load())
 	th.SetSviews(&sc.Sviews)
+	th.SetPerms(sc.perms.Load())
+	th.SetDbms(sc.dbms)
 	ss.thread = th
 	ss.request()
 }
@@ -394,29 +396,32 @@ func cmdAction(ss *serverSession) {
 
 func cmdAdmin(ss *serverSession) {
 	s := ss.GetStr()
-	ss.sc.dbms.Admin(s, &ss.sc.Sviews)
+	ss.sc.dbms.Admin(s, &ss.sc.Sviews, ss.thread.Perms())
 	ss.PutBool(true)
 }
 
-const maxAuthTries = 3
+const maxAuthTries = 8
+
+var authLimiter = rate.NewLimiter(rate.Limit(4), 1)
+var authContext = context.Background()
 
 func cmdAuth(ss *serverSession) {
 	data := ss.GetVal() // consume even if closing so request's Remaining assert passes
 	// prevent brute force attacks
+	authLimiter.Wait(authContext)
 	if ss.sc.authTries.Add(1) > maxAuthTries {
 		serverConnsLock.Lock()
 		defer serverConnsLock.Unlock()
 		ss.sc.close()
 		return
 	}
-	if _, ok := ss.sc.dbms.(*DbmsUnauth); !ok {
-		panic("already authorized")
-	}
-	result, perms := auth(ss.thread, data)
+	result := ss.sc.dbms.Auth(ss.thread, data)
 	if result {
 		ss.sc.authTries.Store(0)
-		ss.sc.perms.Store(perms)
-		ss.sc.dbms = ss.sc.dbms.(*DbmsUnauth).dbms // remove DbmsUnauth
+		ss.sc.perms.Store(ss.thread.Perms())
+		if du, ok := ss.sc.dbms.(*DbmsUnauth); ok {
+			ss.sc.dbms = du.dbms
+		}
 	}
 	ss.PutBool(true).PutBool(result)
 }
@@ -477,7 +482,8 @@ func cmdCommit(ss *serverSession) {
 }
 
 func cmdConnections(ss *serverSession) {
-	ss.PutBool(true).PutVal(connections())
+	val := ss.sc.dbms.Connections()
+	ss.PutBool(true).PutVal(val)
 }
 
 func connections() *SuObject {
@@ -487,7 +493,7 @@ func connections() *SuObject {
 	for _, sc := range serverConns {
 		sc.sessionsLock.Lock()
 		for _, ss := range sc.sessions {
-			list.Add(SuStr(ss.sessionId.Load()))
+			list.Add(StrVal(ss.sessionId.Load()))
 		}
 		sc.sessionsLock.Unlock()
 	}
@@ -496,7 +502,7 @@ func connections() *SuObject {
 
 func cmdCursor(ss *serverSession) {
 	query := ss.GetStr()
-	q := ss.sc.dbms.Cursor(query, &ss.sc.Sviews)
+	q := ss.sc.dbms.Cursor(query, &ss.sc.Sviews, ss.thread.Perms())
 	num := int(lastNum.Add(1))
 	ss.cursors[num] = q
 	ss.PutBool(true).PutInt(num)
@@ -522,10 +528,6 @@ func cmdErase(ss *serverSession) {
 
 func cmdExec(ss *serverSession) {
 	ob := ss.GetVal()
-	fname := execName(ob)
-	if p := ss.sc.perms.Load(); p == nil || !p.ServerEvalAllowed(fname) {
-		panic("ServerEval: not permitted: " + fname)
-	}
 	v := ss.sc.dbms.Exec(ss.thread, ob)
 	ss.PutResult(v)
 }
@@ -536,21 +538,21 @@ func cmdFinal(ss *serverSession) {
 }
 
 func cmdGet(ss *serverSession) {
-	tbl, hdr, row := ss.getQorTC()
-	ss.rowResult(tbl, hdr, false, row)
+	tbl, hdr, row, off := ss.getQorTC()
+	ss.rowResult(tbl, hdr, false, row, off)
 }
 
-func (ss *serverSession) getQorTC() (tbl string, hdr *Header, row Row) {
+func (ss *serverSession) getQorTC() (tbl string, hdr *Header, row Row, off uint64) {
 	dir := ss.getDir()
 	t, _ := ss.getTran()
 	if t == nil {
 		q := ss.getQuery()
 		hdr = q.Header()
-		row, tbl = q.Get(ss.thread, dir)
+		row, tbl, off = q.Get(ss.thread, dir)
 	} else {
 		c := ss.getCursor()
 		hdr = c.Header()
-		row, tbl = c.Get(ss.thread, t, dir)
+		row, tbl, off = c.Get(ss.thread, t, dir)
 	}
 	return
 }
@@ -558,20 +560,20 @@ func (ss *serverSession) getQorTC() (tbl string, hdr *Header, row Row) {
 func (ss *serverSession) getDir() Dir {
 	dir := Dir(ss.GetByte())
 	trace.ClientServer.Println("    <-", string(dir))
-	return Dir(dir)
+	return dir
 }
 
 const maxRec = 1024 * 1024 // 1 mb
 
-func (ss *serverSession) rowResult(tbl string, hdr *Header, sendHdr bool, row Row) {
-	if row == nil {
+func (ss *serverSession) rowResult(tbl string, hdr *Header, sendHdr bool, row Row, off uint64) {
+	if row.Eof() {
 		ss.PutBool(true).PutBool(false)
 	} else {
 		rec, flds := rowToRecord(row, hdr)
 		if len(rec) > maxRec {
 			panic("result too large")
 		}
-		ss.PutBool(true).PutBool(true).PutInt(int(row[0].Off))
+		ss.PutBool(true).PutBool(true).PutInt(int(off))
 		if sendHdr {
 			ss.PutStrs(hdr.AppendDerived(flds))
 		}
@@ -582,9 +584,8 @@ func (ss *serverSession) rowResult(tbl string, hdr *Header, sendHdr bool, row Ro
 
 func rowToRecord(row Row, hdr *Header) (rec Record, fields []string) {
 	// this must match cmdHeader
-	if len(row) == 1 {
-		assert.That(len(hdr.Fields) == 1)
-		return maybeSqueeze(row[0].Record, hdr)
+	if len(hdr.Fields) == 1 {
+		return maybeSqueeze(row.Get(0), hdr)
 	}
 	var rb RecordBuilder
 	fields = hdr.GetFields()
@@ -642,14 +643,13 @@ func cmdGetOne(ss *serverSession) {
 	}
 	tran, _ := ss.getTran()
 	query := ss.GetVal()
-	var g func(*Thread, Value, Dir) (Row, *Header, string)
 	if tran == nil {
-		g = ss.sc.dbms.Get
-	} else {
-		g = tran.Get
+		// no transaction, create a read transaction with the connection's perms
+		tran = ss.sc.dbms.Transaction(false, ss.thread.Perms())
+		defer tran.Complete()
 	}
-	row, hdr, tbl := g(ss.thread, query, dir)
-	ss.rowResult(tbl, hdr, true, row)
+	row, hdr, tbl, off := tran.Get(ss.thread, query, dir)
+	ss.rowResult(tbl, hdr, true, row, off)
 }
 
 func cmdHeader(ss *serverSession) {
@@ -686,7 +686,7 @@ func cmdKeys(ss *serverSession) {
 
 func cmdKill(ss *serverSession) {
 	sessionId := ss.GetStr()
-	n := kill(sessionId)
+	n := ss.sc.dbms.Kill(sessionId)
 	ss.PutBool(true).PutInt(n)
 }
 
@@ -838,7 +838,7 @@ func cmdTimestamp(ss *serverSession) {
 
 func cmdTransaction(ss *serverSession) {
 	update := ss.GetBool()
-	tran := ss.sc.dbms.Transaction(update)
+	tran := ss.sc.dbms.Transaction(update, ss.thread.Perms())
 	tn := tran.Num()
 	ss.trans[tn] = tran
 	ss.PutBool(true).PutInt(tn)

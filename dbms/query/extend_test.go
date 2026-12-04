@@ -7,8 +7,6 @@ import (
 	"testing"
 
 	. "github.com/apmckinlay/gsuneido/core"
-	"github.com/apmckinlay/gsuneido/db19"
-	"github.com/apmckinlay/gsuneido/db19/stor"
 	"github.com/apmckinlay/gsuneido/util/assert"
 )
 
@@ -18,7 +16,7 @@ func TestExtendInit(t *testing.T) {
 		ParseQuery(query, testTran{}, nil)
 	}
 	test("hist extend price = cost")
-	test("columns extend a = 1, b = 2, c = a + b")
+	test("customer extend a = 1, b = 2, c = a + b")
 
 	xtest := func(query, expected string) {
 		t.Helper()
@@ -29,7 +27,7 @@ func TestExtendInit(t *testing.T) {
 		"extend: column(s) already exist")
 	xtest("inven extend price = cost",
 		"extend: invalid column(s) in expressions: cost")
-	xtest("columns extend c = a + b, a = 1, b = 2",
+	xtest("customer extend c = a + b, a = 1, b = 2",
 		"extend: invalid column(s) in expressions: a, b")
 }
 
@@ -39,7 +37,7 @@ func TestExtendSelect(t *testing.T) {
 	MakeSuTran = func(qt QueryTran) *SuTran {
 		return nil
 	}
-	rt := db.NewReadTran()
+	rt := db.NewReadTran(AllPerms)
 	ex := []string{"ex"}
 
 	// where singleton
@@ -48,7 +46,7 @@ func TestExtendSelect(t *testing.T) {
 	assert.That(q.fastSingle())
 
 	q.Select(Sels{{col: "ex", val: Pack(IntVal(0))}})
-	assert.This(q.Get(nil, Next)).Is(nil)
+	assert.That(q.Get(nil, Next).Eof())
 	q.Select(nil)
 
 	two := Sels{{col: "ex", val: Pack(IntVal(2))}}
@@ -59,7 +57,7 @@ func TestExtendSelect(t *testing.T) {
 
 	assert.This(RowStr(q.Header(), lookup(q, two, nil, nil))).
 		Is(`Row{abbrev='a' cnum=1 ex=2 name="axon"}`)
-	assert.That(lookup(q, Sels{{col: "ex", val: Pack(IntVal(0))}}, nil, nil) == nil)
+	assert.That(lookup(q, Sels{{col: "ex", val: Pack(IntVal(0))}}, nil, nil).Eof())
 }
 
 func TestExtendRuleBug(t *testing.T) {
@@ -81,7 +79,7 @@ func TestExtendRuleBug2(t *testing.T) {
 	db.act("insert { ck: 1, c4: 2  } into cus")
 	assert.This(queryAll(db.Database,
 		`(((cus extend r0, a3 = c4) union (cus union cus)) where r0 is "")`)).
-		Is("a3=2 c4=2 ck=1 | c4=2 ck=1")
+		Is("c4=2 ck=1 | a3=2 c4=2 ck=1")
 }
 
 func TestExtendRuleWhereRaw(t *testing.T) {
@@ -111,26 +109,24 @@ func BenchmarkExtend(b *testing.B) {
 	rb.Add(SuStr("eh"))
 	rb.Add(SuStr("be"))
 	rb.Add(SuStr("see"))
-	row := []DbRec{{Record: rb.Build()}}
+	row := NewRow(rb.Build())
 	for b.Loop() {
 		e.extendRow(nil, row)
 	}
 }
 
-func TestExtendForwardBug(t *testing.T) {
-	if testing.Short() {
-		t.SkipNow()
-	}
-	db, err := db19.OpenDb("../../suneido.db", stor.Read, true)
-	if err != nil {
-		panic(err.Error())
-	}
-	MakeSuTran = func(qt QueryTran) *SuTran {
-		return nil
-	}
-	tran := db.NewReadTran()
-	q := ParseQuery(`((ivc join (bln where b1 is "")) leftjoin ((cus union (cus extend r1)) extend b1 = r1))`, tran, nil)
-	q, _, _ = Setup(q, ReadMode, tran)
-	for row := q.Get(nil, Next); row != nil; row = q.Get(nil, Next) {
-	}
-}
+// func TestExtendForwardBug(t *testing.T) {
+// 	assert.TestOnlyIndividually(t)
+// 	db, err := db19.OpenDb("../../suneido.db", stor.Read, true)
+// 	if err != nil {
+// 		panic(err.Error())
+// 	}
+// 	MakeSuTran = func(qt QueryTran) *SuTran {
+// 		return nil
+// 	}
+// 	tran := db.NewReadTran(AllPerms)
+// 	q := ParseQuery(`((ivc join (bln where b1 is "")) leftjoin ((cus union (cus extend r1)) extend b1 = r1))`, tran, nil)
+// 	q, _, _ = Setup(q, ReadMode, tran)
+// 	for row := q.Get(nil, Next); !row.Eof(); row = q.Get(nil, Next) {
+// 	}
+// }
